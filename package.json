@@ -5,10 +5,18 @@
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
-    "./client": { "types": "./dist/client.d.ts", "import": "./dist/client.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js"
+    }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
@@ -18,11 +26,11 @@
     "better-auth": ">=1.7.28 <1.8"
   },
   "dependencies": {
+    "@simplewebauthn/browser": "13.3.0",
     "@simplewebauthn/server": "13.3.3"
   },
   "devDependencies": {
     "better-auth": "1.7.28",
-    "@simplewebauthn/browser": "13.3.0",
     "typescript": "5.9.3",
     "vitest": "3.2.4",
     "@types/node": "24.10.1"

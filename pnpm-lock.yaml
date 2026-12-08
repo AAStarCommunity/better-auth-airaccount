@@ -8,13 +8,13 @@ importers:
 
   .:
     dependencies:
+      '@simplewebauthn/browser':
+        specifier: 13.3.0
+        version: 13.3.0
       '@simplewebauthn/server':
         specifier: 13.3.3
         version: 13.3.3
     devDependencies:
-      '@simplewebauthn/browser':
-        specifier: 13.3.0
-        version: 13.3.0
       '@types/node':
         specifier: 24.10.1
         version: 24.10.1
