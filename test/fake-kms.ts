@@ -1,5 +1,10 @@
 import { randomBytes } from "node:crypto";
-import type { PublicKeyCredentialCreationOptionsJSON } from "@simplewebauthn/server";
+import type {
+  AuthenticatorSelectionCriteria,
+  PublicKeyCredentialCreationOptionsJSON,
+} from "@simplewebauthn/server";
+
+type ResidentKey = NonNullable<AuthenticatorSelectionCriteria["residentKey"]>;
 
 export interface FakeKmsCall {
   path: string;
@@ -14,6 +19,12 @@ export interface FakeKms {
   failNextComplete(): void;
   /** 让 BeginRegistration 返回的 options.rp.id 改成这个值（测错误 rpId） */
   setRpId(rpId: string): void;
+  /** 下一次 CompleteRegistration 不走正常逻辑，按 status（默认 200）返回这个 JSON，用一次后复位 */
+  setNextCompleteReply(body: unknown, status?: number): void;
+  /** 下一次任意请求返回 status（默认 307）、Location 头和空 body，用一次后复位 */
+  redirectNext(location: string, status?: number): void;
+  /** BeginRegistration 的 authenticatorSelection.residentKey；undefined 表示去掉该字段 */
+  setResidentKey(value: "required" | "preferred" | "discouraged" | undefined): void;
   /** 已完成登记的钥匙：KeyId -> CredentialId */
   keys: Map<string, string>;
 }
@@ -24,6 +35,9 @@ export function createFakeKms(): FakeKms {
   const challenges = new Map<string, string>();
   let rpId = "aastar.io";
   let failComplete = false;
+  let residentKey: ResidentKey | undefined = "required";
+  let nextCompleteReply: { body: unknown; status: number } | undefined;
+  let nextRedirect: { location: string; status: number } | undefined;
 
   const fetchImpl: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
@@ -32,23 +46,37 @@ export function createFakeKms(): FakeKms {
     const headers = headersToRecord(request.headers);
     const text = await request.text();
     let body: unknown = null;
+    let invalidJson = false;
     if (text.length > 0) {
       try {
         body = parseJson(text);
       } catch {
-        calls.push({ path: url.pathname, headers, body: text });
-        return json(400, { error: "invalid json" });
+        body = text;
+        invalidJson = true;
       }
     }
     calls.push({ path: url.pathname, headers, body });
 
+    if (nextRedirect !== undefined) {
+      const pending = nextRedirect;
+      nextRedirect = undefined;
+      return redirect(pending.status, pending.location);
+    }
+    if (invalidJson) {
+      return json(400, { error: "invalid json" });
+    }
     if (request.method !== "POST") {
       return json(405, { error: "method not allowed" });
     }
     if (segment === "BeginRegistration") {
-      return json(200, beginRegistration(body, rpId, challenges));
+      return json(200, beginRegistration(body, rpId, residentKey, challenges));
     }
     if (segment === "CompleteRegistration") {
+      if (nextCompleteReply !== undefined) {
+        const pending = nextCompleteReply;
+        nextCompleteReply = undefined;
+        return json(pending.status, pending.body);
+      }
       if (failComplete) {
         failComplete = false;
         return json(500, { error: "complete failed" });
@@ -68,12 +96,22 @@ export function createFakeKms(): FakeKms {
     setRpId(next) {
       rpId = next;
     },
+    setNextCompleteReply(body, status) {
+      nextCompleteReply = { body, status: status ?? 200 };
+    },
+    redirectNext(location, status) {
+      nextRedirect = { location, status: status ?? 307 };
+    },
+    setResidentKey(value) {
+      residentKey = value;
+    },
   };
 }
 
 function beginRegistration(
   body: unknown,
   rpId: string,
+  residentKey: ResidentKey | undefined,
   challenges: Map<string, string>,
 ): { ChallengeId: string; Options: PublicKeyCredentialCreationOptionsJSON } {
   const record = asRecord(body);
@@ -82,6 +120,10 @@ function beginRegistration(
   const challenge = base64url(randomBytes(32));
   const challengeId = base64url(randomBytes(16));
   challenges.set(challengeId, challenge);
+  const authenticatorSelection: AuthenticatorSelectionCriteria = { userVerification: "required" };
+  if (residentKey !== undefined) {
+    authenticatorSelection.residentKey = residentKey;
+  }
   return {
     ChallengeId: challengeId,
     Options: {
@@ -95,10 +137,7 @@ function beginRegistration(
       pubKeyCredParams: [{ type: "public-key", alg: -7 }],
       timeout: 60000,
       attestation: "none",
-      authenticatorSelection: {
-        residentKey: "required",
-        userVerification: "required",
-      },
+      authenticatorSelection,
     },
   };
 }
@@ -110,8 +149,13 @@ function completeRegistration(
 ): Response {
   const record = asRecord(body);
   const challengeId = readString(record, "ChallengeId");
-  if (challengeId === undefined || !challenges.has(challengeId)) {
+  const issued = challengeId === undefined ? undefined : challenges.get(challengeId);
+  if (challengeId === undefined || issued === undefined) {
     return json(400, { error: "unknown challenge" });
+  }
+  const presented = readPresentedChallenge(record.Credential);
+  if (presented !== undefined && presented !== issued) {
+    return json(400, { error: "challenge mismatch" });
   }
   const credentialId = readCredentialId(record.Credential);
   if (credentialId === undefined) {
@@ -136,6 +180,26 @@ function readString(record: Record<string, unknown>, key: string): string | unde
   return typeof value === "string" ? value : undefined;
 }
 
+/** clientDataJSON 不存在时返回 undefined（沿用旧调用，不校验）；存在但解不出 challenge 时返回空串，从而与签发值不匹配。 */
+function readPresentedChallenge(credential: unknown): string | undefined {
+  if (!isRecord(credential) || !isRecord(credential.response)) {
+    return undefined;
+  }
+  const encoded = credential.response.clientDataJSON;
+  if (typeof encoded !== "string") {
+    return undefined;
+  }
+  try {
+    const parsed = parseJson(Buffer.from(encoded, "base64url").toString("utf8"));
+    if (isRecord(parsed) && typeof parsed.challenge === "string") {
+      return parsed.challenge;
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
 function readCredentialId(value: unknown): string | undefined {
   if (!isRecord(value)) {
     return undefined;
@@ -156,6 +220,13 @@ function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: { "content-type": "application/json" },
+  });
+}
+
+function redirect(status: number, location: string): Response {
+  return new Response(null, {
+    status,
+    headers: { location },
   });
 }
 

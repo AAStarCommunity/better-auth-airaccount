@@ -20,17 +20,29 @@ export interface SoftCredential {
 }
 
 export interface SoftAuthenticator {
-  /** 按 creation options 生成新凭据。origin 写进 clientDataJSON，默认 "https://cos72.aastar.io"；rpId 默认取 options.rp.id。 */
+  /** 按 creation options 生成新凭据。origin 写进 clientDataJSON，默认 "https://cos72.aastar.io"；rpId 默认取 options.rp.id。fmt 写入 attestationObject，默认 "none"（attStmt 仍为空 map）。crossOrigin 写入 clientDataJSON，默认 false。 */
   register(
     options: PublicKeyCredentialCreationOptionsJSON,
-    opts?: { origin?: string; rpId?: string },
+    opts?: { origin?: string; rpId?: string; fmt?: string; crossOrigin?: boolean },
   ): Promise<RegistrationResponseJSON>;
-  /** 用已登记的凭据出断言。credentialId 不给时：options.allowCredentials 非空则取其中第一个本认证器认识的，否则取最近登记的一个（可发现凭据）。每次调用 counter 先 +1 再写入 authData。 */
+  /** 用已登记的凭据出断言。credentialId 不给时：options.allowCredentials 非空则取其中第一个本认证器认识的，否则取最近登记的一个（可发现凭据）。每次调用 counter 先 +1 再写入 authData。crossOrigin 写入 clientDataJSON，默认 false。userHandle 给字符串则覆盖响应字段，给 null 则省略该字段，不给则沿用注册时的 user.id。 */
   authenticate(
     options: PublicKeyCredentialRequestOptionsJSON,
-    opts?: { origin?: string; rpId?: string; credentialId?: string; counter?: number },
+    opts?: {
+      origin?: string;
+      rpId?: string;
+      credentialId?: string;
+      counter?: number;
+      crossOrigin?: boolean;
+      userHandle?: string | null;
+    },
   ): Promise<AuthenticationResponseJSON>;
   readonly credentials: SoftCredential[];
+}
+
+/** 返回副本，只改外层 id，rawId 保持不变。 */
+export function withMismatchedId<T extends { id: string; rawId: string }>(response: T, id: string): T {
+  return { ...response, id };
 }
 
 const DEFAULT_ORIGIN = "https://cos72.aastar.io";
@@ -57,6 +69,8 @@ export function createSoftAuthenticator(): SoftAuthenticator {
         throw new Error("rpId is required");
       }
       const origin = opts?.origin ?? DEFAULT_ORIGIN;
+      const fmt = opts?.fmt ?? "none";
+      const crossOrigin = opts?.crossOrigin ?? false;
       const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
       const jwk = publicKey.export({ format: "jwk" });
       const x = coordinate(jwk.x, "x");
@@ -77,7 +91,7 @@ export function createSoftAuthenticator(): SoftAuthenticator {
         x,
         y,
       });
-      const clientData = clientDataJSON("webauthn.create", options.challenge, origin);
+      const clientData = clientDataJSON("webauthn.create", options.challenge, origin, crossOrigin);
       stored.push({ credential, privateKey });
       credentials.push(credential);
       return {
@@ -88,7 +102,7 @@ export function createSoftAuthenticator(): SoftAuthenticator {
         clientExtensionResults: {},
         response: {
           clientDataJSON: base64url(clientData),
-          attestationObject: base64url(attestationObject(authData)),
+          attestationObject: base64url(attestationObject(authData, fmt)),
           transports: ["internal"],
         },
       };
@@ -97,6 +111,7 @@ export function createSoftAuthenticator(): SoftAuthenticator {
       const record = selectCredential(stored, options, opts?.credentialId);
       const rpId = opts?.rpId ?? options.rpId ?? record.credential.rpId;
       const origin = opts?.origin ?? DEFAULT_ORIGIN;
+      const crossOrigin = opts?.crossOrigin ?? false;
       const signCount = opts?.counter !== undefined ? opts.counter : record.credential.counter + 1;
       assertUint32(signCount);
       record.credential.counter = signCount;
@@ -105,23 +120,26 @@ export function createSoftAuthenticator(): SoftAuthenticator {
         flags: FLAG_UP | FLAG_UV,
         signCount,
       });
-      const clientData = clientDataJSON("webauthn.get", options.challenge, origin);
+      const clientData = clientDataJSON("webauthn.get", options.challenge, origin, crossOrigin);
       const signature = signEs256(
         record.privateKey,
         concat([authData, sha256(clientData)]),
       );
+      const assertion: AuthenticationResponseJSON["response"] = {
+        clientDataJSON: base64url(clientData),
+        authenticatorData: base64url(authData),
+        signature: base64url(signature),
+      };
+      if (opts?.userHandle !== null) {
+        assertion.userHandle = opts?.userHandle ?? record.credential.userHandle;
+      }
       return {
         id: record.credential.id,
         rawId: record.credential.id,
         type: "public-key",
         authenticatorAttachment: "platform",
         clientExtensionResults: {},
-        response: {
-          clientDataJSON: base64url(clientData),
-          authenticatorData: base64url(authData),
-          signature: base64url(signature),
-          userHandle: record.credential.userHandle,
-        },
+        response: assertion,
       };
     },
   };
@@ -191,9 +209,9 @@ function buildAuthData(input: {
   ]);
 }
 
-function attestationObject(authData: Uint8Array): Uint8Array {
+function attestationObject(authData: Uint8Array, fmt: string): Uint8Array {
   return encodeCbor([
-    ["fmt", "none"],
+    ["fmt", fmt],
     ["attStmt", []],
     ["authData", authData],
   ]);
@@ -203,8 +221,9 @@ function clientDataJSON(
   type: "webauthn.create" | "webauthn.get",
   challenge: string,
   origin: string,
+  crossOrigin: boolean,
 ): Uint8Array {
-  return utf8(JSON.stringify({ type, challenge, origin, crossOrigin: false }));
+  return utf8(JSON.stringify({ type, challenge, origin, crossOrigin }));
 }
 
 function signEs256(privateKey: KeyObject, data: Uint8Array): Uint8Array {
