@@ -6,7 +6,7 @@ import {
   type PublicKeyCredentialRequestOptionsJSON,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/browser";
-import type { BetterFetch } from "better-auth/client";
+import type { BetterFetch, ClientStore } from "better-auth/client";
 import type { airAccount } from "./index.js";
 
 export type AirAccountServerPlugin = ReturnType<typeof airAccount>;
@@ -22,6 +22,18 @@ interface SignInOptionsResponse {
 }
 
 /**
+ * Only these caller-supplied fetch fields are passed through; method, body and
+ * `throw` are always controlled by the plugin.
+ */
+function safeFetchOptions(fetchOptions?: Record<string, unknown>): Record<string, unknown> {
+  if (!fetchOptions || typeof fetchOptions !== "object") return {};
+  const safe: Record<string, unknown> = {};
+  if (fetchOptions.headers !== undefined) safe.headers = fetchOptions.headers;
+  if (fetchOptions.signal !== undefined) safe.signal = fetchOptions.signal;
+  return safe;
+}
+
+/**
  * Client plugin for `airAccount()`. Provides two actions that wrap the
  * WebAuthn ceremonies:
  *
@@ -33,40 +45,42 @@ export const airAccountClient = () => {
   return {
     id: "airaccount",
     $InferServerPlugin: {} as AirAccountServerPlugin,
-    getActions: ($fetch: BetterFetch) => ({
+    getActions: ($fetch: BetterFetch, $store: ClientStore) => ({
       registerAirAccount: async (fetchOptions?: Record<string, unknown>) => {
         const options = await $fetch("/airaccount/register/options", {
           method: "POST",
           throw: false,
-          ...fetchOptions,
+          ...safeFetchOptions(fetchOptions),
         });
         if (!options.data) return options;
         const { challengeId, options: creationOptions } = options.data as RegisterOptionsResponse;
         const credential = await startRegistration({ optionsJSON: creationOptions });
-        const { clientExtensionResults: _clientExtensionResults, ...response } = credential;
-        return $fetch("/airaccount/register/verify", {
+        const verified = await $fetch("/airaccount/register/verify", {
           method: "POST",
-          body: { challengeId, response: response as RegistrationResponseJSON },
+          body: { challengeId, response: credential as RegistrationResponseJSON },
           throw: false,
-          ...fetchOptions,
+          ...safeFetchOptions(fetchOptions),
         });
+        if (verified.data) $store.notify("$sessionSignal");
+        return verified;
       },
       signInWithAirAccount: async (fetchOptions?: Record<string, unknown>) => {
         const options = await $fetch("/airaccount/sign-in/options", {
           method: "POST",
           throw: false,
-          ...fetchOptions,
+          ...safeFetchOptions(fetchOptions),
         });
         if (!options.data) return options;
         const { challengeId, options: requestOptions } = options.data as SignInOptionsResponse;
         const assertion = await startAuthentication({ optionsJSON: requestOptions });
-        const { clientExtensionResults: _clientExtensionResults, ...response } = assertion;
-        return $fetch("/airaccount/sign-in/verify", {
+        const verified = await $fetch("/airaccount/sign-in/verify", {
           method: "POST",
-          body: { challengeId, response: response as AuthenticationResponseJSON },
+          body: { challengeId, response: assertion as AuthenticationResponseJSON },
           throw: false,
-          ...fetchOptions,
+          ...safeFetchOptions(fetchOptions),
         });
+        if (verified.data) $store.notify("$sessionSignal");
+        return verified;
       },
     }),
   };

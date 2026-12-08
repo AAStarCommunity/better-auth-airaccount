@@ -68,3 +68,34 @@ export function objectRecord(label: string): Check<Record<string, unknown>> {
     return value as Record<string, unknown>;
   };
 }
+
+/** A string with a length cap, so a single field cannot balloon the request body. */
+export function boundedString(label: string, maxLength = 16 * 1024): Check<string> {
+  return (value) => {
+    if (typeof value !== "string" || value.length === 0) {
+      throw new Error(`${label} must be a non-empty string`);
+    }
+    if (value.length > maxLength) {
+      throw new Error(`${label} must be at most ${maxLength} characters`);
+    }
+    return value;
+  };
+}
+
+/** A bounded array of bounded strings (e.g. WebAuthn transports). */
+export function boundedStringArray(label: string, maxItems: number, maxItemLength: number): Check<string[]> {
+  return (value) => {
+    if (!Array.isArray(value)) {
+      throw new Error(`${label} must be an array of strings`);
+    }
+    if (value.length > maxItems) {
+      throw new Error(`${label} must have at most ${maxItems} entries`);
+    }
+    for (const item of value) {
+      if (typeof item !== "string" || item.length === 0 || item.length > maxItemLength) {
+        throw new Error(`${label} entries must be strings of 1..${maxItemLength} characters`);
+      }
+    }
+    return value;
+  };
+}

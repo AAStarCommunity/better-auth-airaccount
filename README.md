@@ -9,8 +9,15 @@ The plugin is designed to run inside an identity provider — AAStar's Passport 
 - **Sign-in never touches the KMS and never produces an on-chain signature.** At registration the plugin verifies the WebAuthn registration response itself and stores the passkey *public key* in its own table. At sign-in it verifies the assertion locally against that stored public key. The KMS is only called during registration (`BeginRegistration` / `CompleteRegistration`), where it generates the on-chain key inside the TEE and binds it to the credential.
 - The passkey public key lives at the identity provider; the on-chain private key lives in the KMS TEE. Neither side can sign alone.
 - Passkeys cannot create users (Passport rule): registering an AirAccount passkey requires an existing, fresh session (email OTP / Google / GitHub first).
-- Challenges are single-use (consumed on first verify), expire (`challengeTtlSeconds`, default 300 s), and are bound to the session user at registration.
-- Sign-in errors do not distinguish "unknown credential" from "verification failed" (both 401), and responses never include the stored public key.
+- Challenges are single-use (consumed on first verify), expire (`challengeTtlSeconds`, default 300 s), and registration challenges are bound to the session user (`airaccount-register:<userId>:<challengeId>`), so a leaked challenge id is useless to any other account.
+- Only `fmt: "none"` attestation is accepted at registration; any other attestation format is rejected before verification so the server never makes outbound requests to certificate/metadata services.
+- Cross-origin WebAuthn ceremonies (`crossOrigin: true` in clientDataJSON) are rejected for both registration and sign-in.
+- The options returned to the browser always force `authenticatorSelection.residentKey = "required"`, `requireResidentKey = true`, `userVerification = "required"`, regardless of what the KMS returned — sign-in is username-less and needs discoverable (resident) credentials.
+- The plugin never follows KMS redirects: any 3xx response fails the KMS call instead of sending credentials to the `Location` target.
+- Sign-in requires a matching `account` row (`providerId: "airaccount"`, `accountId = credentialId`, same `userId`) in addition to the passkey row. Unlinking that account through the public `/unlink-account` endpoint deletes the passkey row too (via a plugin hook), so the passkey can no longer sign in; `/airaccount/status` only lists passkeys that still have an account binding.
+- The signature counter is advanced with a conditional update (`WHERE id = … AND counter = <old value>`); if it no longer matches (a concurrent assertion already advanced it), sign-in fails with 401 and no session is created.
+- The registration `userHandle` (the KMS `Options.user.id`) is stored on the passkey row and must be echoed back unchanged in every sign-in assertion.
+- Sign-in errors do not distinguish "unknown credential" from "verification failed" from "unlinked" (all 401 `AUTHENTICATION_FAILED`), duplicate credential ids return the same 400 `REGISTRATION_VERIFICATION_FAILED` as a failed verification, and responses never include the stored public key.
 
 ## Installation
 
@@ -53,7 +60,9 @@ export const auth = betterAuth({
 });
 ```
 
-`origins` must be non-empty and every entry must be `https` (`localhost` excepted); `kms.endpoint` must be `https` (`localhost` excepted). Invalid options throw at startup.
+`origins` must be non-empty and every entry must be `https` (`localhost` excepted); `kms.endpoint` must be `https` (`localhost` excepted). If `kms.origin` is set it must be one of `origins`. Invalid options throw at startup.
+
+`rpId` defaults to `"aastar.io"` and **production deployments must keep that default** — the rpId is the security boundary of every AirAccount passkey. Overriding it (e.g. `"localhost"`) is only for local development.
 
 ### Wallet claims
 
@@ -87,7 +96,26 @@ await authClient.signInWithAirAccount();
 | POST | `/airaccount/sign-in/verify` | no | Verifies the assertion locally, creates a session + `set-cookie` |
 | GET | `/airaccount/status` | required | Lists the current user's passkeys (no public key / counter) |
 
-`/airaccount/register/*` and `/airaccount/sign-in/*` are rate-limited to 10 requests per 60 seconds. Error codes are exported as `AIRACCOUNT_ERROR_CODES`.
+`/airaccount/register/*` and `/airaccount/sign-in/*` are rate-limited to 10 requests per 60 seconds by default. Error codes are exported as `AIRACCOUNT_ERROR_CODES`.
+
+### Rate limiting in production
+
+The built-in rule counts per Better Auth instance. On serverless/Workers (one instance per isolate) each instance counts separately, so configure a **shared** rate-limit store and make sure the real client IP reaches Better Auth:
+
+```ts
+export const auth = betterAuth({
+  // ...
+  rateLimit: {
+    storage: "database", // or a secondary storage (Redis, KV, …)
+  },
+  advanced: {
+    ipAddress: {
+      // behind Cloudflare, trust the CDN header instead of the socket address
+      ipAddressHeaders: ["cf-connecting-ip"],
+    },
+  },
+});
+```
 
 ## Database
 
@@ -100,13 +128,14 @@ The plugin adds one model, `airAccountPasskey`:
 | `publicKey` | string | base64url-encoded COSE public key |
 | `counter` | number | WebAuthn signature counter |
 | `transports` | string \| null | comma-separated |
+| `userHandle` | string | the KMS `Options.user.id` at registration; must be echoed in every sign-in assertion |
 | `kmsEndpoint` | string | KMS base URL used at registration |
 | `kmsKeyId` | string | `KeyId` returned by KMS `CompleteRegistration` |
 | `address` | string \| null | on-chain address (empty in phase 1) |
 | `chainId` | number \| null | on-chain chain id (empty in phase 1) |
 | `createdAt` | date | |
 
-A successful registration also creates an `account` row with `providerId: "airaccount"` and `accountId = credentialId`.
+A successful registration also creates an `account` row with `providerId: "airaccount"` and `accountId = credentialId`. The passkey row and the account row are written in one transaction (`runWithTransaction` from `@better-auth/core/context`); if either write fails, nothing is persisted and the endpoint returns 500 `REGISTRATION_PERSIST_FAILED` (adapters without real transaction support additionally delete the just-written passkey row in the error path). If the KMS already issued a key at that point, that key is orphaned — see Known limitations.
 
 ## Why the rpId must be under `aastar.io`
 
@@ -118,5 +147,5 @@ Creating the on-chain smart account (passkey-at-birth) and 2-of-3 guardian recov
 
 ## Known limitations
 
-- If the KMS completes a registration but writing the passkey row then fails, the KMS keeps a key that no row points to. Nothing can sign with it without that passkey, but it is not cleaned up.
+- If the KMS completes a registration but the transactional write of the passkey + account rows then fails (500 `REGISTRATION_PERSIST_FAILED`), the KMS keeps a key that no row points to. Nothing can sign with it without that passkey, but the key cannot be recycled and is not cleaned up.
 - Passkeys registered before this plugin (for example by YetAnotherAA) are not known to it: their public keys live only in the KMS. They need to be registered again, or imported once the KMS exposes a read-only public-key lookup.

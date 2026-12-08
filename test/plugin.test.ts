@@ -14,14 +14,18 @@ import {
   type AirAccountOptions,
   type AirAccountPasskeyRow,
 } from "../src/index.js";
-import { createSoftAuthenticator, type SoftAuthenticator } from "./authenticator.js";
+import { createSoftAuthenticator, withMismatchedId, type SoftAuthenticator } from "./authenticator.js";
 import { createFakeKms, type FakeKms } from "./fake-kms.js";
 
 const BASE_URL = "https://cos72.aastar.io";
 const BASE_PATH = "/passport/api/auth";
 const SECRET = "test-secret-test-secret-test-secret-32";
 
-function createTestAuth(pluginOptions?: Partial<AirAccountOptions>, kms?: FakeKms) {
+function createTestAuth(
+  pluginOptions?: Partial<AirAccountOptions>,
+  kms?: FakeKms,
+  extraOptions?: Partial<BetterAuthOptions>,
+) {
   const fakeKms = kms ?? createFakeKms();
   const db: MemoryDB = {
     user: [],
@@ -36,6 +40,7 @@ function createTestAuth(pluginOptions?: Partial<AirAccountOptions>, kms?: FakeKm
     basePath: BASE_PATH,
     secret: SECRET,
     emailAndPassword: { enabled: true },
+    ...extraOptions,
     plugins: [
       airAccount({
         origins: [BASE_URL],
@@ -105,6 +110,10 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function errorCode(res: CallResult): unknown {
+  return asRecord(res.data).code;
+}
+
 async function registerOptions(auth: TestContext["auth"], cookie: string) {
   const res = await call(auth, "/airaccount/register/options", { method: "POST", cookie });
   return res;
@@ -114,7 +123,7 @@ async function fullRegister(
   ctx: TestContext,
   cookie: string,
   authenticator: SoftAuthenticator,
-  registerOpts?: { origin?: string; rpId?: string },
+  registerOpts?: { origin?: string; rpId?: string; fmt?: string; crossOrigin?: boolean },
 ) {
   const optionsRes = await registerOptions(ctx.auth, cookie);
   expect(optionsRes.status).toBe(200);
@@ -140,7 +149,14 @@ async function signInOptions(auth: TestContext["auth"]) {
 async function fullSignIn(
   ctx: TestContext,
   authenticator: SoftAuthenticator,
-  authOpts?: { origin?: string; rpId?: string; credentialId?: string; counter?: number },
+  authOpts?: {
+    origin?: string;
+    rpId?: string;
+    credentialId?: string;
+    counter?: number;
+    crossOrigin?: boolean;
+    userHandle?: string | null;
+  },
 ) {
   const { challengeId, options } = await signInOptions(ctx.auth);
   const response = await authenticator.authenticate(options, authOpts);
@@ -149,6 +165,10 @@ async function fullSignIn(
     body: { challengeId, response },
   });
   return { verifyRes, response, challengeId };
+}
+
+function completeRegistrationCalls(ctx: TestContext) {
+  return ctx.kms.calls.filter((c) => c.path.endsWith("/CompleteRegistration"));
 }
 
 afterEach(() => {
@@ -175,6 +195,8 @@ describe("airAccount plugin", () => {
     expect(rows[0]!.userId.length).toBeGreaterThan(0);
     expect(typeof rows[0]!.publicKey).toBe("string");
     expect(rows[0]!.publicKey.length).toBeGreaterThan(0);
+    expect(typeof rows[0]!.userHandle).toBe("string");
+    expect(rows[0]!.userHandle.length).toBeGreaterThan(0);
 
     // 响应里不能出现公钥
     const raw = JSON.stringify(verifyRes.data);
@@ -182,7 +204,7 @@ describe("airAccount plugin", () => {
     expect(raw).not.toContain(rows[0]!.publicKey);
 
     // KMS CompleteRegistration 被调用一次，且带 Origin 头
-    const completeCalls = ctx.kms.calls.filter((c) => c.path.endsWith("/CompleteRegistration"));
+    const completeCalls = completeRegistrationCalls(ctx);
     expect(completeCalls).toHaveLength(1);
     expect(completeCalls[0]!.headers["origin"]).toBe(BASE_URL);
     const beginCalls = ctx.kms.calls.filter((c) => c.path.endsWith("/BeginRegistration"));
@@ -196,7 +218,7 @@ describe("airAccount plugin", () => {
     expect(airAccounts[0]!.accountId).toBe(rows[0]!.credentialId);
   });
 
-  it("用登记的 Passkey 登录：拿到 set-cookie，get-session 能得到同一用户", async () => {
+  it("用登记的 Passkey 登录：拿到 set-cookie，get-session 能得到同一用户，且登录过程不调用 KMS", async () => {
     const ctx = createTestAuth();
     const cookie = await signUp(ctx.auth, "ada@example.com");
     const sessionUser = await call(ctx.auth, "/get-session", { cookie });
@@ -205,9 +227,12 @@ describe("airAccount plugin", () => {
     const authenticator = createSoftAuthenticator();
     await fullRegister(ctx, cookie, authenticator);
 
+    const kmsCallsBefore = ctx.kms.calls.length;
     const { verifyRes } = await fullSignIn(ctx, authenticator);
     expect(verifyRes.status).toBe(200);
     expect(verifyRes.setCookie).toContain("better-auth.session_token");
+    // 登录不调用 KMS
+    expect(ctx.kms.calls.length).toBe(kmsCallsBefore);
 
     const sessionCookie = cookieOf(verifyRes.setCookie);
     const sessionRes = await call(ctx.auth, "/get-session", { cookie: sessionCookie });
@@ -217,7 +242,7 @@ describe("airAccount plugin", () => {
     expect((asRecord(verifyRes.data).user as { id: string }).id).toBe(userId);
   });
 
-  it("同一个 challengeId + response 重放被拒绝", async () => {
+  it("同一个 challengeId + response 重放被拒绝（CHALLENGE_NOT_FOUND）", async () => {
     const ctx = createTestAuth();
     const cookie = await signUp(ctx.auth, "ada@example.com");
     const authenticator = createSoftAuthenticator();
@@ -231,7 +256,8 @@ describe("airAccount plugin", () => {
     const first = await call(ctx.auth, "/airaccount/register/verify", { method: "POST", cookie, body });
     expect(first.status).toBe(200);
     const replay = await call(ctx.auth, "/airaccount/register/verify", { method: "POST", cookie, body });
-    expect(replay.status).toBeGreaterThanOrEqual(400);
+    expect(replay.status).toBe(400);
+    expect(errorCode(replay)).toBe("CHALLENGE_NOT_FOUND");
     expect(ctx.db["airAccountPasskey"]).toHaveLength(1);
   });
 
@@ -239,10 +265,12 @@ describe("airAccount plugin", () => {
     const ctx = createTestAuth();
     const cookie = await signUp(ctx.auth, "ada@example.com");
     const authenticator = createSoftAuthenticator();
-    await fullRegister(ctx, cookie, authenticator);
+    const registered = await fullRegister(ctx, cookie, authenticator);
+    expect(registered.verifyRes.status).toBe(200);
 
     const { verifyRes } = await fullSignIn(ctx, authenticator, { origin: "https://evil.example" });
     expect(verifyRes.status).toBe(401);
+    expect(errorCode(verifyRes)).toBe("AUTHENTICATION_FAILED");
     expect(verifyRes.setCookie).toBeNull();
   });
 
@@ -250,7 +278,8 @@ describe("airAccount plugin", () => {
     const ctx = createTestAuth();
     const cookie = await signUp(ctx.auth, "ada@example.com");
     const authenticator = createSoftAuthenticator();
-    await fullRegister(ctx, cookie, authenticator);
+    const registered = await fullRegister(ctx, cookie, authenticator);
+    expect(registered.verifyRes.status).toBe(200);
 
     const { verifyRes } = await fullSignIn(ctx, authenticator, { rpId: "evil.example" });
     expect(verifyRes.status).toBe(401);
@@ -270,13 +299,35 @@ describe("airAccount plugin", () => {
       () => new Response("boom", { status: 500 }),
       () => new Response("not json", { status: 200 }),
       () => Response.json({ ChallengeId: "c1", Options: { rp: { id: "aastar.io" } } }),
+      // challenge 太短（解码后不足 16 字节）
+      () =>
+        Response.json({
+          ChallengeId: "c1",
+          Options: {
+            rp: { id: "aastar.io" },
+            user: { id: "u1" },
+            challenge: "AAAA",
+            pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          },
+        }),
+      // pubKeyCredParams 为空
+      () =>
+        Response.json({
+          ChallengeId: "c1",
+          Options: {
+            rp: { id: "aastar.io" },
+            user: { id: "u1" },
+            challenge: Buffer.from("0123456789abcdef").toString("base64url"),
+            pubKeyCredParams: [],
+          },
+        }),
     ]) {
       const ctx = createTestAuth({ kms: { fetch: async () => reply() } });
       const cookie = await signUp(ctx.auth, "ada@example.com");
       const before = ctx.db.verification!.length;
       const res = await registerOptions(ctx.auth, cookie);
       expect(res.status).toBe(502);
-      expect(asRecord(res.data).code).toBe("KMS_BEGIN_FAILED");
+      expect(errorCode(res)).toBe("KMS_BEGIN_FAILED");
       expect(ctx.db.verification!.length).toBe(before);
     }
   });
@@ -288,22 +339,58 @@ describe("airAccount plugin", () => {
     const authenticator = createSoftAuthenticator();
     const { verifyRes } = await fullRegister(ctx, cookie, authenticator);
     expect(verifyRes.status).toBe(502);
+    expect(errorCode(verifyRes)).toBe("KMS_COMPLETE_FAILED");
     expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
     const accounts = ctx.db["account"] as unknown as { providerId: string }[];
     expect(accounts.filter((a) => a.providerId === "airaccount")).toHaveLength(0);
   });
 
-  it("未知凭据登录返回 401", async () => {
+  it("KMS CompleteRegistration 返回非法结构时 502 KMS_COMPLETE_FAILED，不写库", async () => {
+    for (const bad of [null, { KeyId: "", CredentialId: "cred-1" }, { CredentialId: "cred-1" }, "nope"]) {
+      const ctx = createTestAuth();
+      const cookie = await signUp(ctx.auth, "ada@example.com");
+      const authenticator = createSoftAuthenticator();
+      const optionsRes = await registerOptions(ctx.auth, cookie);
+      const { challengeId, options } = asRecord(optionsRes.data) as {
+        challengeId: string;
+        options: PublicKeyCredentialCreationOptionsJSON;
+      };
+      const response = await authenticator.register(options);
+      ctx.kms.setNextCompleteReply(bad);
+      const verifyRes = await call(ctx.auth, "/airaccount/register/verify", {
+        method: "POST",
+        cookie,
+        body: { challengeId, response },
+      });
+      expect(verifyRes.status).toBe(502);
+      expect(errorCode(verifyRes)).toBe("KMS_COMPLETE_FAILED");
+      expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
+    }
+  });
+
+  it("未知凭据登录返回 401 AUTHENTICATION_FAILED", async () => {
     const ctx = createTestAuth();
     const { challengeId } = await signInOptions(ctx.auth);
     const res = await call(ctx.auth, "/airaccount/sign-in/verify", {
       method: "POST",
       body: {
         challengeId,
-        response: { id: "unknown-credential-id", response: {} },
+        response: {
+          id: "unknown-credential-id",
+          rawId: "unknown-credential-id",
+          type: "public-key",
+          response: {
+            clientDataJSON: Buffer.from(
+              JSON.stringify({ type: "webauthn.get", challenge: "x", origin: BASE_URL }),
+            ).toString("base64url"),
+            authenticatorData: "AAAA",
+            signature: "AAAA",
+          },
+        },
       },
     });
     expect(res.status).toBe(401);
+    expect(errorCode(res)).toBe("AUTHENTICATION_FAILED");
     expect(res.setCookie).toBeNull();
   });
 
@@ -323,6 +410,56 @@ describe("airAccount plugin", () => {
     expect(rolled.verifyRes.setCookie).toBeNull();
   });
 
+  it("counter 先 12 后 11：第二个断言失败", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    await fullRegister(ctx, cookie, authenticator);
+
+    const high = await fullSignIn(ctx, authenticator, { counter: 12 });
+    expect(high.verifyRes.status).toBe(200);
+
+    const low = await fullSignIn(ctx, authenticator, { counter: 11 });
+    expect(low.verifyRes.status).toBe(401);
+    expect(low.verifyRes.setCookie).toBeNull();
+  });
+
+  it("并发提交两份相同 counter 的断言只有一个成功", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    await fullRegister(ctx, cookie, authenticator);
+
+    const first = await signInOptions(ctx.auth);
+    const second = await signInOptions(ctx.auth);
+    const responseA = await authenticator.authenticate(first.options, { counter: 7 });
+    const responseB = await authenticator.authenticate(second.options, { counter: 7 });
+    const [resA, resB] = await Promise.all([
+      call(ctx.auth, "/airaccount/sign-in/verify", {
+        method: "POST",
+        body: { challengeId: first.challengeId, response: responseA },
+      }),
+      call(ctx.auth, "/airaccount/sign-in/verify", {
+        method: "POST",
+        body: { challengeId: second.challengeId, response: responseB },
+      }),
+    ]);
+    const statuses = [resA.status, resB.status].sort();
+    expect(statuses).toEqual([200, 401]);
+  });
+
+  it("始终返回 counter 0 的认证器可以正常登录", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    await fullRegister(ctx, cookie, authenticator);
+
+    const first = await fullSignIn(ctx, authenticator, { counter: 0 });
+    expect(first.verifyRes.status).toBe(200);
+    const second = await fullSignIn(ctx, authenticator, { counter: 0 });
+    expect(second.verifyRes.status).toBe(200);
+  });
+
   it("status 不含 publicKey / counter", async () => {
     const ctx = createTestAuth();
     const cookie = await signUp(ctx.auth, "ada@example.com");
@@ -340,7 +477,7 @@ describe("airAccount plugin", () => {
     expect(typeof passkeys[0]!.kmsKeyId).toBe("string");
   });
 
-  it("用户 B 拿用户 A 的 register challengeId 去 verify 被拒绝", async () => {
+  it("用户 B 拿用户 A 的 register challengeId 去 verify 被拒绝，A 仍能用同一个 challengeId 完成登记", async () => {
     const ctx = createTestAuth();
     const cookieA = await signUp(ctx.auth, "ada@example.com", "Ada");
     const cookieB = await signUp(ctx.auth, "bob@example.com", "Bob");
@@ -353,14 +490,26 @@ describe("airAccount plugin", () => {
     };
 
     const authenticatorB = createSoftAuthenticator();
-    const response = await authenticatorB.register(options);
-    const res = await call(ctx.auth, "/airaccount/register/verify", {
+    const responseB = await authenticatorB.register(options);
+    const resB = await call(ctx.auth, "/airaccount/register/verify", {
       method: "POST",
       cookie: cookieB,
-      body: { challengeId, response },
+      body: { challengeId, response: responseB },
     });
-    expect(res.status).toBe(401);
+    expect(resB.status).toBe(400);
+    expect(errorCode(resB)).toBe("CHALLENGE_NOT_FOUND");
     expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
+
+    // A 的 challenge 没有被 B 消耗掉，A 可以继续完成登记
+    const authenticatorA = createSoftAuthenticator();
+    const responseA = await authenticatorA.register(options);
+    const resA = await call(ctx.auth, "/airaccount/register/verify", {
+      method: "POST",
+      cookie: cookieA,
+      body: { challengeId, response: responseA },
+    });
+    expect(resA.status).toBe(200);
+    expect(ctx.db["airAccountPasskey"]).toHaveLength(1);
   });
 
   it("过期的 challenge 被拒绝", async () => {
@@ -388,6 +537,255 @@ describe("airAccount plugin", () => {
     expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
   });
 
+  it("解绑 airaccount account 后 passkey 行被删除，不能再登录，status 为空", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const { verifyRes } = await fullRegister(ctx, cookie, authenticator);
+    expect(verifyRes.status).toBe(200);
+    expect(ctx.db["airAccountPasskey"]).toHaveLength(1);
+
+    const accounts = ctx.db["account"] as unknown as { id: string; providerId: string }[];
+    const airAccount = accounts.find((a) => a.providerId === "airaccount");
+    expect(airAccount).toBeDefined();
+    const unlink = await call(ctx.auth, "/unlink-account", {
+      method: "POST",
+      cookie,
+      body: { accountId: airAccount!.id },
+    });
+    expect(unlink.status).toBe(200);
+    expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
+
+    const { verifyRes: signInRes } = await fullSignIn(ctx, authenticator);
+    expect(signInRes.status).toBe(401);
+    expect(errorCode(signInRes)).toBe("AUTHENTICATION_FAILED");
+    expect(signInRes.setCookie).toBeNull();
+
+    const statusRes = await call(ctx.auth, "/airaccount/status", { cookie });
+    expect(statusRes.status).toBe(200);
+    expect(asRecord(statusRes.data).passkeys as unknown[]).toHaveLength(0);
+  });
+
+  it("写库失败（account.create 被拒）时整体回滚：500 REGISTRATION_PERSIST_FAILED，无 passkey 行，无法登录", async () => {
+    const ctx = createTestAuth(undefined, undefined, {
+      databaseHooks: {
+        account: {
+          create: {
+            before: async (account) => (account.providerId === "airaccount" ? false : undefined),
+          },
+        },
+      },
+    });
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const { verifyRes } = await fullRegister(ctx, cookie, authenticator);
+    expect(verifyRes.status).toBe(500);
+    expect(errorCode(verifyRes)).toBe("REGISTRATION_PERSIST_FAILED");
+    expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
+    const accounts = ctx.db["account"] as unknown as { providerId: string }[];
+    expect(accounts.filter((a) => a.providerId === "airaccount")).toHaveLength(0);
+
+    const { verifyRes: signInRes } = await fullSignIn(ctx, authenticator);
+    expect(signInRes.status).toBe(401);
+  });
+
+  it("attestation fmt 为 packed 时被拒，且不会调用 KMS CompleteRegistration", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const { verifyRes } = await fullRegister(ctx, cookie, authenticator, { fmt: "packed" });
+    expect(verifyRes.status).toBe(400);
+    expect(errorCode(verifyRes)).toBe("REGISTRATION_VERIFICATION_FAILED");
+    expect(completeRegistrationCalls(ctx)).toHaveLength(0);
+    expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
+  });
+
+  it("KMS 重定向（3xx）视为失败：register/options 返回 502，且不会向 Location 发请求", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    ctx.kms.redirectNext("https://evil.example/steal");
+    const res = await registerOptions(ctx.auth, cookie);
+    expect(res.status).toBe(502);
+    expect(errorCode(res)).toBe("KMS_BEGIN_FAILED");
+    // 只有发给 fake KMS 的那一次 BeginRegistration 被记录，没有任何请求落到 Location
+    expect(ctx.kms.calls).toHaveLength(1);
+    expect(ctx.kms.calls[0]!.path.endsWith("/BeginRegistration")).toBe(true);
+    expect(JSON.stringify(ctx.kms.calls)).not.toContain("steal");
+  });
+
+  it("存下的 kmsEndpoint 与当前配置不同时 register/verify 拒绝（CHALLENGE_NOT_FOUND）", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const optionsRes = await registerOptions(ctx.auth, cookie);
+    expect(optionsRes.status).toBe(200);
+    const { challengeId, options } = asRecord(optionsRes.data) as {
+      challengeId: string;
+      options: PublicKeyCredentialCreationOptionsJSON;
+    };
+    const response = await authenticator.register(options);
+
+    const verifications = ctx.db["verification"] as unknown as { identifier: string; value: string }[];
+    const row = verifications.find((v) => v.identifier.startsWith("airaccount-register:"));
+    expect(row).toBeDefined();
+    const stored = JSON.parse(row!.value) as Record<string, unknown>;
+    stored.kmsEndpoint = "https://other-kms.example";
+    row!.value = JSON.stringify(stored);
+
+    const verifyRes = await call(ctx.auth, "/airaccount/register/verify", {
+      method: "POST",
+      cookie,
+      body: { challengeId, response },
+    });
+    expect(verifyRes.status).toBe(400);
+    expect(errorCode(verifyRes)).toBe("CHALLENGE_NOT_FOUND");
+    expect(completeRegistrationCalls(ctx)).toHaveLength(0);
+  });
+
+  it("KMS 返回 residentKey=discouraged 时，浏览器拿到的 options 仍强制 required", async () => {
+    const ctx = createTestAuth();
+    ctx.kms.setResidentKey("discouraged");
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+
+    const optionsRes = await registerOptions(ctx.auth, cookie);
+    expect(optionsRes.status).toBe(200);
+    const { options } = asRecord(optionsRes.data) as {
+      challengeId: string;
+      options: PublicKeyCredentialCreationOptionsJSON;
+    };
+    const selection = options.authenticatorSelection as Record<string, unknown>;
+    expect(selection.residentKey).toBe("required");
+    expect(selection.requireResidentKey).toBe(true);
+    expect(selection.userVerification).toBe("required");
+
+    // 用强制后的 options 仍可完成登记
+    const { challengeId } = asRecord(optionsRes.data) as { challengeId: string };
+    const response = await authenticator.register(options);
+    const verifyRes = await call(ctx.auth, "/airaccount/register/verify", {
+      method: "POST",
+      cookie,
+      body: { challengeId, response },
+    });
+    expect(verifyRes.status).toBe(200);
+  });
+
+  it("外层 id 与 rawId 不一致（withMismatchedId）被拒，且不调用 KMS", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const optionsRes = await registerOptions(ctx.auth, cookie);
+    const { challengeId, options } = asRecord(optionsRes.data) as {
+      challengeId: string;
+      options: PublicKeyCredentialCreationOptionsJSON;
+    };
+    const response = await authenticator.register(options);
+    const mismatched = withMismatchedId(response, "some-other-id");
+    const verifyRes = await call(ctx.auth, "/airaccount/register/verify", {
+      method: "POST",
+      cookie,
+      body: { challengeId, response: mismatched },
+    });
+    expect(verifyRes.status).toBe(400);
+    expect(errorCode(verifyRes)).toBe("REGISTRATION_VERIFICATION_FAILED");
+    expect(completeRegistrationCalls(ctx)).toHaveLength(0);
+  });
+
+  it("transports 不是字符串数组被拒", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const optionsRes = await registerOptions(ctx.auth, cookie);
+    const { challengeId, options } = asRecord(optionsRes.data) as {
+      challengeId: string;
+      options: PublicKeyCredentialCreationOptionsJSON;
+    };
+    const response = await authenticator.register(options);
+    (response.response as { transports: unknown }).transports = "internal";
+    const verifyRes = await call(ctx.auth, "/airaccount/register/verify", {
+      method: "POST",
+      cookie,
+      body: { challengeId, response },
+    });
+    expect(verifyRes.status).toBe(400);
+    expect(completeRegistrationCalls(ctx)).toHaveLength(0);
+  });
+
+  it("重复 credentialId 返回与验证失败相同的 400 REGISTRATION_VERIFICATION_FAILED", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const sessionUser = await call(ctx.auth, "/get-session", { cookie });
+    const userId = (asRecord(asRecord(sessionUser.data).user) as { id: string }).id;
+    const authenticator = createSoftAuthenticator();
+    const optionsRes = await registerOptions(ctx.auth, cookie);
+    const { challengeId, options } = asRecord(optionsRes.data) as {
+      challengeId: string;
+      options: PublicKeyCredentialCreationOptionsJSON;
+    };
+    const response = await authenticator.register(options);
+
+    // 模拟该 credentialId 已被登记
+    (ctx.db["airAccountPasskey"] as unknown[]).push({
+      id: "dup-row",
+      userId,
+      credentialId: response.id,
+      publicKey: "cHVia2V5",
+      counter: 0,
+      transports: null,
+      userHandle: "u",
+      kmsEndpoint: "https://kms.aastar.io",
+      kmsKeyId: "key-dup",
+      address: null,
+      chainId: null,
+      createdAt: new Date(),
+    });
+
+    const verifyRes = await call(ctx.auth, "/airaccount/register/verify", {
+      method: "POST",
+      cookie,
+      body: { challengeId, response },
+    });
+    expect(verifyRes.status).toBe(400);
+    expect(errorCode(verifyRes)).toBe("REGISTRATION_VERIFICATION_FAILED");
+    expect(completeRegistrationCalls(ctx)).toHaveLength(0);
+  });
+
+  it("注册时 crossOrigin=true 被拒", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const { verifyRes } = await fullRegister(ctx, cookie, authenticator, { crossOrigin: true });
+    expect(verifyRes.status).toBe(400);
+    expect(errorCode(verifyRes)).toBe("REGISTRATION_VERIFICATION_FAILED");
+    expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
+  });
+
+  it("登录时 crossOrigin=true 被拒", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    await fullRegister(ctx, cookie, authenticator);
+
+    const { verifyRes } = await fullSignIn(ctx, authenticator, { crossOrigin: true });
+    expect(verifyRes.status).toBe(401);
+    expect(verifyRes.setCookie).toBeNull();
+  });
+
+  it("登录时 userHandle 被换掉或省略都 401", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    await fullRegister(ctx, cookie, authenticator);
+
+    const swapped = await fullSignIn(ctx, authenticator, { userHandle: "someone-else" });
+    expect(swapped.verifyRes.status).toBe(401);
+    expect(swapped.verifyRes.setCookie).toBeNull();
+
+    const omitted = await fullSignIn(ctx, authenticator, { userHandle: null });
+    expect(omitted.verifyRes.status).toBe(401);
+    expect(omitted.verifyRes.setCookie).toBeNull();
+  });
+
   it("airAccountWalletClaims：无 wallet scope 返回 {}，有则返回地址", async () => {
     const ctx = createTestAuth();
     const cookie = await signUp(ctx.auth, "ada@example.com");
@@ -402,6 +800,7 @@ describe("airAccount plugin", () => {
       publicKey: "cHVia2V5",
       counter: 0,
       transports: "internal",
+      userHandle: "handle-1",
       kmsEndpoint: "https://kms.aastar.io",
       kmsKeyId: "key-1",
       address: "0x1234567890abcdef",
@@ -418,7 +817,7 @@ describe("airAccount plugin", () => {
     await expect(claims({ user: { id: "no-such-user" }, scopes: [WALLET_SCOPE] })).resolves.toEqual({});
   });
 
-  it("启动校验：origins 为空 / http 非 localhost / kms.endpoint 非 https 抛错", () => {
+  it("启动校验：origins 为空 / http 非 localhost / kms.endpoint 非 https / kms.origin 不在 origins 里 抛错", () => {
     expect(() => airAccount({ origins: [] })).toThrow();
     expect(() => airAccount({ origins: ["http://example.com"] })).toThrow();
     expect(() => airAccount({ origins: ["https://cos72.aastar.io"], kms: { endpoint: "http://kms.example.com" } })).toThrow();
@@ -426,5 +825,11 @@ describe("airAccount plugin", () => {
     expect(() => airAccount({ origins: ["https://cos72.aastar.io/passport"] })).toThrow(/bare origin/);
     expect(() => airAccount({ origins: ["https://4seas.xyz"] })).toThrow(/rpId/);
     expect(() => airAccount({ origins: ["https://evil-aastar.io"] })).toThrow(/rpId/);
+    expect(() =>
+      airAccount({ origins: ["https://cos72.aastar.io"], kms: { origin: "https://other.example" } }),
+    ).toThrow(/kms\.origin/);
+    expect(() =>
+      airAccount({ origins: ["https://cos72.aastar.io"], kms: { origin: "https://cos72.aastar.io" } }),
+    ).not.toThrow();
   });
 });
