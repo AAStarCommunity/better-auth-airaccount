@@ -292,19 +292,30 @@ describe("fake kms", () => {
     expect(await readJson(response)).toEqual({ error: "unknown challenge" });
   });
 
+  it("Credential 不带 challenge 时 CompleteRegistration 返回 400", async () => {
+    const kms = createFakeKms();
+    const started = asBegin(await readJson(await post(kms.fetch, "https://kms.example/BeginRegistration", {})));
+    const response = await post(kms.fetch, "https://kms.example/CompleteRegistration", {
+      ChallengeId: started.ChallengeId,
+      Credential: { id: "cred-1" },
+    });
+    expect(response.status).toBe(400);
+    expect(kms.keys.size).toBe(0);
+  });
+
   it("failNextComplete 只让下一次登记返回 500", async () => {
     const kms = createFakeKms();
     const started = asBegin(await readJson(await post(kms.fetch, "https://kms.example/BeginRegistration", {})));
     kms.failNextComplete();
     const failed = await post(kms.fetch, "https://kms.example/CompleteRegistration", {
       ChallengeId: started.ChallengeId,
-      Credential: { id: "cred-1" },
+      Credential: credentialFor(started, "cred-1"),
     });
     expect(failed.status).toBe(500);
     expect(kms.keys.size).toBe(0);
     const retried = await post(kms.fetch, "https://kms.example/CompleteRegistration", {
       ChallengeId: started.ChallengeId,
-      Credential: { id: "cred-1" },
+      Credential: credentialFor(started, "cred-1"),
     });
     expect(retried.status).toBe(200);
     expect(kms.keys.size).toBe(1);
@@ -359,7 +370,7 @@ describe("fake kms", () => {
     const started = asBegin(await readJson(await post(kms.fetch, "https://kms.example/BeginRegistration", {})));
     const injected = await post(kms.fetch, "https://kms.example/CompleteRegistration", {
       ChallengeId: started.ChallengeId,
-      Credential: { id: "cred-1" },
+      Credential: credentialFor(started, "cred-1"),
     });
     expect(injected.status).toBe(200);
     expect(await readJson(injected)).toBeNull();
@@ -375,7 +386,7 @@ describe("fake kms", () => {
 
     const normal = await post(kms.fetch, "https://kms.example/CompleteRegistration", {
       ChallengeId: started.ChallengeId,
-      Credential: { id: "cred-1" },
+      Credential: credentialFor(started, "cred-1"),
     });
     expect(normal.status).toBe(200);
     expect(kms.keys.size).toBe(1);
@@ -423,6 +434,12 @@ describe("fake kms", () => {
     expect(restored.Options.authenticatorSelection?.residentKey).toBe("required");
   });
 });
+
+/** A minimal credential whose clientDataJSON carries the challenge the fake KMS issued. */
+function credentialFor(started: { Options: PublicKeyCredentialCreationOptionsJSON }, id: string) {
+  const clientData = Buffer.from(JSON.stringify({ challenge: started.Options.challenge })).toString("base64url");
+  return { id, response: { clientDataJSON: clientData } };
+}
 
 function post(fetchImpl: typeof fetch, url: string, body: unknown): Promise<Response> {
   return fetchImpl(url, {

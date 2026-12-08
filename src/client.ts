@@ -25,7 +25,13 @@ interface SignInOptionsResponse {
  * Only these caller-supplied fetch fields are passed through; method, body and
  * `throw` are always controlled by the plugin.
  */
-function safeFetchOptions(fetchOptions?: Record<string, unknown>): Record<string, unknown> {
+/** The per-call options the actions accept; method, body and throw are fixed. */
+export interface AirAccountActionOptions {
+  headers?: HeadersInit;
+  signal?: AbortSignal;
+}
+
+function safeFetchOptions(fetchOptions?: AirAccountActionOptions): Record<string, unknown> {
   if (!fetchOptions || typeof fetchOptions !== "object") return {};
   const safe: Record<string, unknown> = {};
   if (fetchOptions.headers !== undefined) safe.headers = fetchOptions.headers;
@@ -46,7 +52,7 @@ export const airAccountClient = () => {
     id: "airaccount",
     $InferServerPlugin: {} as AirAccountServerPlugin,
     getActions: ($fetch: BetterFetch, $store: ClientStore) => ({
-      registerAirAccount: async (fetchOptions?: Record<string, unknown>) => {
+      registerAirAccount: async (fetchOptions?: AirAccountActionOptions) => {
         const options = await $fetch("/airaccount/register/options", {
           method: "POST",
           throw: false,
@@ -64,7 +70,7 @@ export const airAccountClient = () => {
         if (verified.data) $store.notify("$sessionSignal");
         return verified;
       },
-      signInWithAirAccount: async (fetchOptions?: Record<string, unknown>) => {
+      signInWithAirAccount: async (fetchOptions?: AirAccountActionOptions) => {
         const options = await $fetch("/airaccount/sign-in/options", {
           method: "POST",
           throw: false,

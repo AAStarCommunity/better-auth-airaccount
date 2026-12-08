@@ -154,7 +154,7 @@ function completeRegistration(
     return json(400, { error: "unknown challenge" });
   }
   const presented = readPresentedChallenge(record.Credential);
-  if (presented !== undefined && presented !== issued) {
+  if (presented !== issued) {
     return json(400, { error: "challenge mismatch" });
   }
   const credentialId = readCredentialId(record.Credential);

@@ -11,12 +11,13 @@ The plugin is designed to run inside an identity provider — AAStar's Passport 
 - Passkeys cannot create users (Passport rule): registering an AirAccount passkey requires an existing, fresh session (email OTP / Google / GitHub first).
 - Challenges are single-use (consumed on first verify), expire (`challengeTtlSeconds`, default 300 s), and registration challenges are bound to the session user (`airaccount-register:<userId>:<challengeId>`), so a leaked challenge id is useless to any other account.
 - Only `fmt: "none"` attestation is accepted at registration; any other attestation format is rejected before verification so the server never makes outbound requests to certificate/metadata services.
-- Cross-origin WebAuthn ceremonies (`crossOrigin: true` in clientDataJSON) are rejected for both registration and sign-in.
+- Cross-origin WebAuthn ceremonies are rejected for both registration and sign-in: `crossOrigin` must be absent or exactly `false`, and a `topOrigin` is never accepted. Passport pages must not be framed.
 - The options returned to the browser always force `authenticatorSelection.residentKey = "required"`, `requireResidentKey = true`, `userVerification = "required"`, regardless of what the KMS returned — sign-in is username-less and needs discoverable (resident) credentials.
 - The plugin never follows KMS redirects: any 3xx response fails the KMS call instead of sending credentials to the `Location` target.
 - Sign-in requires a matching `account` row (`providerId: "airaccount"`, `accountId = credentialId`, same `userId`) in addition to the passkey row. Unlinking that account through the public `/unlink-account` endpoint deletes the passkey row too (via a plugin hook), so the passkey can no longer sign in; `/airaccount/status` only lists passkeys that still have an account binding.
 - The signature counter is advanced with a conditional update (`WHERE id = … AND counter = <old value>`); if it no longer matches (a concurrent assertion already advanced it), sign-in fails with 401 and no session is created.
-- The registration `userHandle` (the KMS `Options.user.id`) is stored on the passkey row and must be echoed back unchanged in every sign-in assertion.
+- The registration `userHandle` (the KMS `Options.user.id`, 1–64 bytes, stored in canonical unpadded base64url) is kept on the passkey row and must match the `userHandle` of every sign-in assertion.
+- The credential forwarded to `CompleteRegistration` is rebuilt from the verified fields (`id`, `rawId`, `type`, `clientDataJSON`, `attestationObject`, `transports`); derived browser fields such as `response.publicKey` are dropped, so the KMS has to take the key from the same attestation the plugin verified. A `Status` of `error`/`failed`, or none at all, is treated as a failed registration.
 - Sign-in errors do not distinguish "unknown credential" from "verification failed" from "unlinked" (all 401 `AUTHENTICATION_FAILED`), duplicate credential ids return the same 400 `REGISTRATION_VERIFICATION_FAILED` as a failed verification, and responses never include the stored public key.
 
 ## Installation
@@ -148,4 +149,7 @@ Creating the on-chain smart account (passkey-at-birth) and 2-of-3 guardian recov
 ## Known limitations
 
 - If the KMS completes a registration but the transactional write of the passkey + account rows then fails (500 `REGISTRATION_PERSIST_FAILED`), the KMS keeps a key that no row points to. Nothing can sign with it without that passkey, but the key cannot be recycled and is not cleaned up.
+- On Cloudflare D1 the Better Auth Kysely adapter has no interactive transactions, so the two registration writes are not atomic there. If the Worker stops between them, a passkey row without an account binding remains: it cannot sign in (sign-in and wallet claims require the binding), but it blocks registering the same credential again until it is removed.
+- KMS key derivation is asynchronous (`Status` becomes `ready` later). Phase 1 only stores the key id; anything that signs with the key (phase 2) must wait for `ready` first.
+- The table layout is not stable before 1.0. There is no migration path between 0.x versions; this package has not been deployed anywhere yet.
 - Passkeys registered before this plugin (for example by YetAnotherAA) are not known to it: their public keys live only in the KMS. They need to be registered again, or imported once the KMS exposes a read-only public-key lookup.

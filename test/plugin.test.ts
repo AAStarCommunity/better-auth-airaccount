@@ -537,6 +537,119 @@ describe("airAccount plugin", () => {
     expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
   });
 
+  it("真实浏览器的登记响应（多带 authenticatorData / publicKey / publicKeyAlgorithm）能通过，且这些派生字段不转发给 KMS", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const optionsRes = await registerOptions(ctx.auth, cookie);
+    expect(optionsRes.status).toBe(200);
+    const { challengeId, options } = asRecord(optionsRes.data) as {
+      challengeId: string;
+      options: PublicKeyCredentialCreationOptionsJSON;
+    };
+    expect(options.attestation).toBe("none");
+    const response = await authenticator.register(options);
+    // @simplewebauthn/browser 的 startRegistration 会附带这些字段，值本身服务端不信任
+    const browserLike = {
+      ...response,
+      response: {
+        ...response.response,
+        authenticatorData: "AAAA",
+        publicKey: "BBBB",
+        publicKeyAlgorithm: -7,
+      },
+    };
+    const verifyRes = await call(ctx.auth, "/airaccount/register/verify", {
+      method: "POST",
+      cookie,
+      body: { challengeId, response: browserLike },
+    });
+    expect(verifyRes.status).toBe(200);
+    const forwarded = asRecord(asRecord(completeRegistrationCalls(ctx)[0]!.body).Credential);
+    const forwardedInner = asRecord(forwarded.response);
+    expect(forwardedInner.publicKey).toBeUndefined();
+    expect(forwardedInner.authenticatorData).toBeUndefined();
+    expect(forwardedInner.attestationObject).toBe(response.response.attestationObject);
+
+    const { verifyRes: signInRes } = await fullSignIn(ctx, authenticator);
+    expect(signInRes.status).toBe(200);
+  });
+
+  it("clientDataJSON 带 topOrigin 或非布尔 crossOrigin 时登记被拒，且不调用 KMS", async () => {
+    for (const extra of [{ topOrigin: "https://evil.example" }, { crossOrigin: "true" }]) {
+      const ctx = createTestAuth();
+      const cookie = await signUp(ctx.auth, "ada@example.com");
+      const authenticator = createSoftAuthenticator();
+      const optionsRes = await registerOptions(ctx.auth, cookie);
+      const { challengeId, options } = asRecord(optionsRes.data) as {
+        challengeId: string;
+        options: PublicKeyCredentialCreationOptionsJSON;
+      };
+      const response = await authenticator.register(options);
+      const clientData = JSON.parse(Buffer.from(response.response.clientDataJSON, "base64url").toString("utf8"));
+      const tampered = {
+        ...response,
+        response: {
+          ...response.response,
+          clientDataJSON: Buffer.from(JSON.stringify({ ...clientData, ...extra })).toString("base64url"),
+        },
+      };
+      const verifyRes = await call(ctx.auth, "/airaccount/register/verify", {
+        method: "POST",
+        cookie,
+        body: { challengeId, response: tampered },
+      });
+      expect(verifyRes.status).toBe(400);
+      expect(errorCode(verifyRes)).toBe("REGISTRATION_VERIFICATION_FAILED");
+      expect(completeRegistrationCalls(ctx)).toHaveLength(0);
+    }
+  });
+
+  it("KMS CompleteRegistration 的 Status 为 error 或缺失时 502，不写库", async () => {
+    for (const status of ["error", undefined]) {
+      const ctx = createTestAuth();
+      const cookie = await signUp(ctx.auth, "ada@example.com");
+      const authenticator = createSoftAuthenticator();
+      const optionsRes = await registerOptions(ctx.auth, cookie);
+      const { challengeId, options } = asRecord(optionsRes.data) as {
+        challengeId: string;
+        options: PublicKeyCredentialCreationOptionsJSON;
+      };
+      const response = await authenticator.register(options);
+      ctx.kms.setNextCompleteReply({ KeyId: "key-1", CredentialId: response.id, ...(status ? { Status: status } : {}) });
+      const verifyRes = await call(ctx.auth, "/airaccount/register/verify", {
+        method: "POST",
+        cookie,
+        body: { challengeId, response },
+      });
+      expect(verifyRes.status).toBe(502);
+      expect(errorCode(verifyRes)).toBe("KMS_COMPLETE_FAILED");
+      expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
+    }
+  });
+
+  it("宿主的 account.delete.before 否决解绑时，passkey 行保留且仍能登录", async () => {
+    const ctx = createTestAuth(undefined, undefined, {
+      databaseHooks: {
+        account: {
+          delete: {
+            before: async (account) => (account.providerId === "airaccount" ? false : undefined),
+          },
+        },
+      },
+    });
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const { verifyRes } = await fullRegister(ctx, cookie, authenticator);
+    expect(verifyRes.status).toBe(200);
+    const accounts = ctx.db["account"] as unknown as { id: string; providerId: string }[];
+    const airAccount = accounts.find((a) => a.providerId === "airaccount");
+    await call(ctx.auth, "/unlink-account", { method: "POST", cookie, body: { accountId: airAccount!.id } });
+    expect(ctx.db["airAccountPasskey"]).toHaveLength(1);
+    const { verifyRes: signInRes } = await fullSignIn(ctx, authenticator);
+    expect(signInRes.status).toBe(200);
+  });
+
   it("解绑 airaccount account 后 passkey 行被删除，不能再登录，status 为空", async () => {
     const ctx = createTestAuth();
     const cookie = await signUp(ctx.auth, "ada@example.com");
@@ -786,7 +899,7 @@ describe("airAccount plugin", () => {
     expect(omitted.verifyRes.setCookie).toBeNull();
   });
 
-  it("airAccountWalletClaims：无 wallet scope 返回 {}，有则返回地址", async () => {
+  it("airAccountWalletClaims：无 wallet scope 或未绑定返回 {}，有则返回地址", async () => {
     const ctx = createTestAuth();
     const cookie = await signUp(ctx.auth, "ada@example.com");
     const sessionUser = await call(ctx.auth, "/get-session", { cookie });
@@ -809,6 +922,16 @@ describe("airAccount plugin", () => {
     });
 
     const claims = airAccountWalletClaims(() => ctx.auth);
+    // 没有 airaccount 的 account 绑定（例如已解绑）时不给地址
+    await expect(claims({ user: { id: userId }, scopes: [WALLET_SCOPE] })).resolves.toEqual({});
+    (ctx.db["account"] as unknown as Record<string, unknown>[]).push({
+      id: "acct-1",
+      userId,
+      accountId: "cred-1",
+      providerId: "airaccount",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
     await expect(claims({ user: { id: userId }, scopes: ["openid", "profile"] })).resolves.toEqual({});
     await expect(claims({ user: { id: userId }, scopes: [WALLET_SCOPE] })).resolves.toEqual({
       wallet_address: "0x1234567890abcdef",
