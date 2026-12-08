@@ -1,0 +1,30 @@
+{
+  "name": "@aastar/better-auth-airaccount",
+  "version": "0.0.0",
+  "description": "Better Auth plugin: sign in with an AirAccount passkey (rpId aastar.io) whose on-chain key lives in a KMS TEE",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./client": { "types": "./dist/client.d.ts", "import": "./dist/client.js" }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "peerDependencies": {
+    "better-auth": ">=1.7.28 <1.8"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "13.3.3"
+  },
+  "devDependencies": {
+    "better-auth": "1.7.28",
+    "@simplewebauthn/browser": "13.3.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4",
+    "@types/node": "24.10.1"
+  }
+}
