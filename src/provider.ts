@@ -13,6 +13,11 @@ export const AIRACCOUNT_ISSUER = "https://passport.aastar.io";
  */
 export const AIRACCOUNT_PLACEHOLDER_EMAIL_DOMAIN = "airaccount.invalid";
 
+/** Reserve the entire placeholder domain on other sign-up and email-change paths. */
+export function isAirAccountPlaceholderEmail(email: string): boolean {
+  return email.trim().toLowerCase().endsWith(`@${AIRACCOUNT_PLACEHOLDER_EMAIL_DOMAIN}`);
+}
+
 const DEFAULT_SCOPES = ["openid", "wallet"] as const;
 
 export interface AirAccountProviderOptions {
@@ -55,7 +60,6 @@ export function airAccountProvider(options: AirAccountProviderOptions): Readonly
     // In Better Auth 1.7.28 setting headers restricts discovery redirects to the same origin.
     discoveryHeaders: { Accept: "application/json" },
     requireIdTokenVerification: true,
-    overrideUserInfo: true,
     clientId: options.clientId,
     clientSecret: options.clientSecret,
     scopes: options.scopes ? [...options.scopes] : [...DEFAULT_SCOPES],
@@ -140,7 +144,7 @@ async function mapProfileToUser(profile: GenericOAuthUserInfo, issuer: string): 
 
 async function emailForSubject(profile: Record<string, unknown>, issuer: string, sub: string): Promise<string> {
   const claimed = stringClaim(profile.email);
-  if (claimed && !claimed.toLowerCase().endsWith(`@${AIRACCOUNT_PLACEHOLDER_EMAIL_DOMAIN}`)) return claimed;
+  if (claimed && !isAirAccountPlaceholderEmail(claimed)) return claimed;
   const bytes = new TextEncoder().encode(`${issuer}\n${sub}`);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const local = Array.from(new Uint8Array(digest, 0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");

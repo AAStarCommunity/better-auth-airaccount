@@ -172,11 +172,57 @@ export const auth = betterAuth({ plugins: [genericOAuth({ config: [airAccountPro
 
 `issuer` defaults to `https://passport.aastar.io`. The helper strips trailing slashes and rejects queries and fragments. It always sets `requireIdTokenVerification: true`. Better Auth skips the provider if discovery lacks a usable issuer or JWKS URI. `scopes` default to `openid` and `wallet`, and PKCE defaults to on. On Better Auth 1.7 the button is `authClient.signIn.social({ provider: "airaccount", callbackURL: "/" })`.
 
-Passport supplies `sub` without an email. For Better Auth's required email field, the helper takes the first 32 lowercase hex characters of SHA-256 over UTF-8 `issuer + "\n" + sub` and appends `@airaccount.invalid`. It uses the normalized issuer and the original case-sensitive subject, and always reports `emailVerified: false`. **Reserve `airaccount.invalid`** by rejecting it case-insensitively at every other registration and email-change entry point. Never add `airaccount` to `account.accountLinking.trustedProviders` for automatic linking. Use explicit linking after reauthentication.
+**Keep one fixed AirAccount issuer per database.** Better Auth looks up accounts by `(providerId, accountId)`. This helper fixes `providerId` to `"airaccount"` and uses `sub` as the account ID. Switching issuers in place could sign a user into an existing account with the same `sub`. Use separate databases or migrate and verify account bindings before switching.
+
+### Reserving placeholder emails
+
+Passport supplies `sub` without an email. For Better Auth's required email field, the helper takes the first 32 lowercase hex characters of SHA-256 over UTF-8 `issuer + "\n" + sub` and appends `@airaccount.invalid`. It uses the normalized issuer and the original case-sensitive subject, and always reports `emailVerified: false`.
+
+Anyone who knows the issuer and subject can compute this address. If another registration or email-change route lets someone claim it first, the legitimate user's first sign-in can be blocked. Import `isAirAccountPlaceholderEmail` from `@aastar/better-auth-airaccount/provider` and reject addresses for which it returns `true` on those routes. It matches the entire reserved domain case-insensitively, including arbitrary local parts. The package does not enforce this on other routes.
+
+### Linking an existing account
+
+For Better Auth 1.7.28, add the following `account` option to the same server configuration as `genericOAuth`. Keep all three settings together.
+
+```ts
+import { betterAuth } from "better-auth";
+import { genericOAuth } from "better-auth/plugins";
+import { airAccountProvider } from "@aastar/better-auth-airaccount/provider";
+
+export const auth = betterAuth({
+  // Include your database configuration here.
+  account: {
+    accountLinking: {
+      trustedProviders: ["airaccount"],
+      disableImplicitLinking: true,
+      allowDifferentEmails: true,
+    },
+  },
+  plugins: [genericOAuth({ config: [airAccountProvider({
+    clientId: process.env.AIRACCOUNT_CLIENT_ID!,
+    clientSecret: process.env.AIRACCOUNT_CLIENT_SECRET,
+  })] })],
+});
+```
+
+Better Auth requires trust to link a provider with an unverified email. The placeholder normally differs from the user's local email, so explicit linking also needs `allowDifferentEmails`. With `disableImplicitLinking`, even an unlinked AirAccount identity that supplies the same email as a verified local user gets `account_not_linked` on sign-in. These two flags apply to all providers in this configuration.
+
+After the user reauthenticates with their existing account, call `linkAirAccount()` from the browser's **Link AirAccount** button while the session is active.
+
+```ts
+import { createAuthClient } from "better-auth/client";
+
+const authClient = createAuthClient();
+export function linkAirAccount() {
+  return authClient.linkSocial({ provider: "airaccount", callbackURL: "/settings" });
+}
+```
+
+This starts `POST /api/auth/link-social`. Better Auth completes the link at `/api/auth/callback/airaccount`. On subsequent visits, `authClient.signIn.social({ provider: "airaccount", callbackURL: "/" })` signs the user into the linked account. The helper leaves `overrideUserInfo` unset so repeat logins preserve the local email, verification status and name.
 
 ### Displaying wallet claims
 
-With the `wallet` scope, Passport may include `wallet_address` and `chain_id`. The provider enables `overrideUserInfo` so the authorization-code flow refreshes the profile on each login, including the name and email. Missing or invalid wallet fields become `null` independently. Addresses require `0x` followed by 40 hex digits. Chain IDs must be positive integers and are stored as decimal strings.
+With the `wallet` scope, Passport may include `wallet_address` and `chain_id`. Missing or invalid wallet fields become `null` independently. Addresses require `0x` followed by 40 hex digits. Chain IDs must be positive integers and are stored as decimal strings.
 
 Use the following pattern from [demo/rp/auth.ts](demo/rp/auth.ts) to show these fields on the session user. Better Auth 1.7.28 filters `input: false` fields from both client input and OAuth profile mapping. The account hooks copy claims from the ID token that Better Auth just verified. Keep `account.updateAccountOnSignIn` enabled (the default) so repeat logins also run the update hook.
 

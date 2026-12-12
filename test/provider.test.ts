@@ -1,5 +1,7 @@
-import { createServer, type Server } from "node:http";
-import { betterAuth } from "better-auth";
+import { generateKeyPairSync, sign } from "node:crypto";
+import type { GenericEndpointContext } from "@better-auth/core";
+import { betterAuth, type Account } from "better-auth";
+import { createAuthClient } from "better-auth/client";
 import { memoryAdapter, type MemoryDB } from "better-auth/adapters/memory";
 import { genericOAuth } from "better-auth/plugins";
 import { readFileSync } from "node:fs";
@@ -10,6 +12,7 @@ import {
   airAccountProvider,
   airAccountWalletFromAccount,
   airAccountWalletFromIdToken,
+  isAirAccountPlaceholderEmail,
 } from "../src/provider.js";
 
 const SECRET = "test-secret-test-secret-test-secret-32";
@@ -17,11 +20,8 @@ const ADDRESS = "0x1234567890abcdef1234567890ABCDEF12345678";
 const EMAIL = `c8dba4411da98544955c68be8960536a@${AIRACCOUNT_PLACEHOLDER_EMAIL_DOMAIN}`;
 
 describe("airAccountProvider", () => {
-  const issuers: Server[] = [];
-
-  afterEach(async () => {
+  afterEach(() => {
     vi.restoreAllMocks();
-    await Promise.all(issuers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
   });
 
   it("does not import the passkey server plugin", () => {
@@ -37,7 +37,7 @@ describe("airAccountProvider", () => {
     expect(config.scopes).toEqual(["openid", "wallet"]);
     expect(config.pkce).toBe(true);
     expect(config.requireIdTokenVerification).toBe(true);
-    expect(config.overrideUserInfo).toBe(true);
+    expect(config.overrideUserInfo).toBeUndefined();
     expect(config.clientId).toBe("web");
     expect(config.clientSecret).toBeUndefined();
     expect(config.redirectURI).toBeUndefined();
@@ -156,6 +156,14 @@ describe("airAccountProvider", () => {
     expect(await email("sub / +")).toBe(await email("sub / +"));
   });
 
+  it("recognizes the whole placeholder domain without matching lookalikes", () => {
+    expect(isAirAccountPlaceholderEmail(EMAIL)).toBe(true);
+    expect(isAirAccountPlaceholderEmail(" other@AIRACCOUNT.INVALID ")).toBe(true);
+    expect(isAirAccountPlaceholderEmail("other@sub.airaccount.invalid")).toBe(false);
+    expect(isAirAccountPlaceholderEmail("other@airaccount.invalid.example")).toBe(false);
+    expect(isAirAccountPlaceholderEmail("other@example.com")).toBe(false);
+  });
+
   it("never marks an email verified or accepts a supplied reserved mailbox", async () => {
     const config = airAccountProvider({ clientId: "c" });
     for (const email of ["user@example.com", "other@AIRACCOUNT.INVALID"]) {
@@ -193,39 +201,45 @@ describe("airAccountProvider", () => {
     }
   });
 
-  it("is accepted by genericOAuth and the sign-in URL targets the issuer authorize endpoint", async () => {
-    const issuer = await startIssuer(issuers);
-    const db: MemoryDB = { user: [], session: [], account: [], verification: [] };
-    const auth = betterAuth({
-      baseURL: "http://localhost:5299",
-      secret: SECRET,
-      database: memoryAdapter(db),
-      emailAndPassword: { enabled: false },
-      plugins: [
-        genericOAuth({
-          config: [airAccountProvider({ clientId: "airaccount-demo-web", issuer: issuer.origin })],
-        }),
-      ],
-    });
+  it("preserves the local profile and syncs wallet changes on the second AirAccount callback", async () => {
+    const { auth, signIn } = createRelyingParty();
+    const first = await signIn({ sub: "user-1", wallet_address: ADDRESS, chain_id: 1 });
+    expect(isAirAccountPlaceholderEmail(first.email)).toBe(true);
+    expect(first).toMatchObject({ emailVerified: false, walletAddress: ADDRESS, chainId: "1" });
 
-    // better-auth 1.7 registers generic OAuth on `/sign-in/social`
-    // (`provider`). 1.6 used `/sign-in/oauth2` (`providerId`); try that first.
-    const oauth2 = await call(auth, "/sign-in/oauth2", {
-      providerId: "airaccount",
-      callbackURL: "/",
-      disableRedirect: true,
+    await (await auth.$context).internalAdapter.updateUser(first.id, LOCAL_PROFILE);
+    const nextAddress = "0xabcdef0123456789abcdef0123456789abcdef01";
+    const second = await signIn({ sub: "user-1", wallet_address: nextAddress, chain_id: 8453 });
+    expect(second).toMatchObject({
+      id: first.id,
+      ...LOCAL_PROFILE,
+      walletAddress: nextAddress,
+      chainId: "8453",
     });
-    const social = await call(auth, "/sign-in/social", {
-      provider: "airaccount",
-      callbackURL: "/",
-      disableRedirect: true,
-    });
-    const hit = oauth2.status === 200 ? oauth2 : social;
-    expect(hit.status).toBe(200);
-    const url = new URL(stringField(hit.data, "url"));
-    expect(`${url.origin}${url.pathname}`).toBe(`${issuer.origin}/authorize`);
-    expect(url.searchParams.get("client_id")).toBe("airaccount-demo-web");
-    expect(url.searchParams.get("scope")?.split(" ")).toEqual(expect.arrayContaining(["openid", "wallet"]));
+  });
+
+  it("links AirAccount explicitly and signs back into the same user without changing their email", async () => {
+    const { db, localUser, callback, signIn } = createRelyingParty();
+    const { id, cookie } = await localUser();
+    const link = await callback({ sub: "linked" }, cookie);
+    expect(link.headers.get("location")).toBe(DONE);
+    expect(db.account).toContainEqual(expect.objectContaining({ providerId: "airaccount", accountId: "linked", userId: id }));
+    expect(db.user).toMatchObject([{ id, ...LOCAL_PROFILE }]);
+
+    // The new browser sends no local session cookie.
+    expect(await signIn({ sub: "linked" })).toMatchObject({ id, ...LOCAL_PROFILE });
+    expect(db.user).toHaveLength(1);
+  });
+
+  it("rejects implicit linking when a different AirAccount subject claims the same email", async () => {
+    const { db, localUser, callback } = createRelyingParty();
+    const { id } = await localUser();
+    const sessions = db.session!.length;
+    const rejected = await callback({ sub: "stranger", email: LOCAL_PROFILE.email });
+    expect(new URL(rejected.headers.get("location")!).searchParams.get("error")).toBe("account_not_linked");
+    expect(db.user).toMatchObject([{ id, ...LOCAL_PROFILE }]);
+    expect(db.account).toMatchObject([{ providerId: "credential", userId: id }]);
+    expect(db.session).toHaveLength(sessions);
   });
 });
 
@@ -235,66 +249,136 @@ function unsignedJwt(payload: Record<string, unknown>): string {
   return `${header}.${body}.`;
 }
 
-function stringField(data: unknown, key: string): string {
-  expect(data).toBeTypeOf("object");
-  const value = (data as Record<string, unknown>)[key];
-  expect(typeof value).toBe("string");
-  return value as string;
-}
+const BASE_URL = "https://rp.example";
+const DONE = `${BASE_URL}/done`;
+const ISSUER = "https://issuer.example";
+const LOCAL_PROFILE = { email: "real@example.com", emailVerified: true, name: "Alice" };
 
-async function call(
-  auth: { handler: (request: Request) => Promise<Response> },
-  path: string,
-  body: Record<string, unknown>,
-): Promise<{ status: number; data: unknown }> {
-  const response = await auth.handler(
-    new Request(`http://localhost:5299/api/auth${path}`, {
-      method: "POST",
-      headers: { "content-type": "application/json", origin: "http://localhost:5299" },
-      body: JSON.stringify(body),
-    }),
-  );
-  const text = await response.text();
-  let data: unknown = text;
-  try {
-    data = text.length > 0 ? JSON.parse(text) : null;
-  } catch {
-    data = text;
-  }
-  return { status: response.status, data };
-}
+type Claims = { sub: string; email?: string; wallet_address?: string; chain_id?: number };
 
-function startIssuer(issuers: Server[]): Promise<{ origin: string }> {
-  const server = createServer((req, res) => {
-    const path = req.url?.split("?")[0];
-    const address = server.address();
-    const port = address && typeof address === "object" ? address.port : 0;
-    const origin = `http://127.0.0.1:${port}`;
-    if (path !== "/.well-known/openid-configuration") {
-      res.writeHead(404);
-      res.end();
-      return;
+function mockIssuer() {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = { ...publicKey.export({ format: "jwk" }), kid: "test", alg: "ES256" };
+  let idToken: string;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    switch (url) {
+      case `${ISSUER}/.well-known/openid-configuration`:
+        return Response.json({
+          issuer: ISSUER,
+          authorization_endpoint: `${ISSUER}/authorize`,
+          token_endpoint: `${ISSUER}/token`,
+          jwks_uri: `${ISSUER}/jwks`,
+          id_token_signing_alg_values_supported: ["ES256"],
+        });
+      case `${ISSUER}/jwks`:
+        return Response.json({ keys: [jwk] });
+      case `${ISSUER}/token`:
+        return Response.json({ access_token: "test-access", token_type: "Bearer", id_token: idToken });
+      default:
+        throw new Error(`Unexpected fetch: ${url}`);
     }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(
-      JSON.stringify({
-        issuer: origin,
-        authorization_endpoint: `${origin}/authorize`,
-        token_endpoint: `${origin}/token`,
-        userinfo_endpoint: `${origin}/userinfo`,
-        jwks_uri: `${origin}/jwks`,
-        response_types_supported: ["code"],
-        subject_types_supported: ["public"],
-        id_token_signing_alg_values_supported: ["RS256"],
-      }),
-    );
   });
-  issuers.push(server);
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = address && typeof address === "object" ? address.port : 0;
-      resolve({ origin: `http://127.0.0.1:${port}` });
+
+  return (claims: Claims, nonce: string) => {
+    const iat = Math.floor(Date.now() / 1000);
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const header = encode({ alg: jwk.alg, kid: jwk.kid });
+    const payload = encode({ iss: ISSUER, aud: "web", iat, exp: iat + 300, nonce, ...claims });
+    const data = `${header}.${payload}`;
+    const signature = sign("sha256", Buffer.from(data), { key: privateKey, dsaEncoding: "ieee-p1363" });
+    idToken = `${data}.${signature.toString("base64url")}`;
+  };
+}
+
+// Exercise the README's server-side hooks with read-only user fields.
+async function syncWallet(account: Account, ctx: GenericEndpointContext | null) {
+  if (!ctx || !["/callback/:id", "/sign-in/social", "/link-social"].includes(ctx.path)) return;
+  const wallet = airAccountWalletFromAccount(account);
+  if (wallet) await ctx.context.internalAdapter.updateUser(account.userId, wallet);
+}
+
+function cookies(headers: Headers) {
+  return headers.getSetCookie().map((cookie) => cookie.split(";")[0]).join("; ");
+}
+
+function createRelyingParty() {
+  const issueToken = mockIssuer();
+  const db: MemoryDB = { user: [], session: [], account: [], verification: [] };
+  const auth = betterAuth({
+    baseURL: BASE_URL,
+    secret: SECRET,
+    logger: { disabled: true },
+    database: memoryAdapter(db),
+    emailAndPassword: { enabled: true },
+    account: {
+      accountLinking: {
+        trustedProviders: ["airaccount"],
+        disableImplicitLinking: true,
+        allowDifferentEmails: true,
+      },
+    },
+    user: {
+      additionalFields: {
+        walletAddress: { type: "string", required: false, input: false },
+        chainId: { type: "string", required: false, input: false },
+      },
+    },
+    databaseHooks: {
+      account: { create: { after: syncWallet }, update: { after: syncWallet } },
+    },
+    plugins: [genericOAuth({ config: [airAccountProvider({ clientId: "web", issuer: ISSUER })] })],
+  });
+
+  async function localUser() {
+    const { headers, response: { user } } = await auth.api.signUpEmail({
+      body: { email: LOCAL_PROFILE.email, name: LOCAL_PROFILE.name, password: "test-password" },
+      returnHeaders: true,
     });
-  });
+    await (await auth.$context).internalAdapter.updateUser(user.id, { emailVerified: true });
+    return { id: user.id, cookie: cookies(headers) };
+  }
+
+  async function callback(claims: Claims, linkCookie?: string) {
+    let stateCookie = "";
+    const client = createAuthClient({
+      baseURL: BASE_URL,
+      fetchOptions: {
+        headers: { origin: BASE_URL, cookie: linkCookie ?? "" },
+        customFetchImpl: async (url, init) => {
+          const response = await auth.handler(new Request(url, init));
+          stateCookie = cookies(response.headers);
+          return response;
+        },
+      },
+    });
+    const options = { provider: "airaccount", callbackURL: DONE, disableRedirect: true };
+    const result = linkCookie ? await client.linkSocial(options) : await client.signIn.social(options);
+    expect(result.error).toBeNull();
+    const url = new URL(result.data!.url!);
+    expect(`${url.origin}${url.pathname}`).toBe(`${ISSUER}/authorize`);
+    expect(url.searchParams.get("client_id")).toBe("web");
+    expect(url.searchParams.get("scope")?.split(" ")).toEqual(expect.arrayContaining(["openid", "wallet"]));
+    expect(url.searchParams.get("redirect_uri")).toBe(`${BASE_URL}/api/auth/callback/airaccount`);
+    expect(url.searchParams.get("nonce")).toBeTruthy();
+    issueToken(claims, url.searchParams.get("nonce")!);
+    const redirect = new URL(url.searchParams.get("redirect_uri")!);
+    redirect.searchParams.set("state", url.searchParams.get("state")!);
+    redirect.searchParams.set("code", "test-code");
+    const response = await auth.handler(new Request(redirect, {
+      headers: { cookie: [linkCookie, stateCookie].filter(Boolean).join("; ") },
+    }));
+    expect(response.status).toBe(302);
+    return response;
+  }
+
+  async function signIn(claims: Claims) {
+    const response = await callback(claims);
+    expect(response.headers.get("location")).toBe(DONE);
+    const session = await auth.api.getSession({ headers: new Headers({ cookie: cookies(response.headers) }) });
+    expect(session).not.toBeNull();
+    return session!.user;
+  }
+
+  return { auth, db, localUser, callback, signIn };
 }
