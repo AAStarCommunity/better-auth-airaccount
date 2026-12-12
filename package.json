@@ -36,7 +36,8 @@
     "test": "vitest run",
     "demo": "vite --config demo/vite.config.ts demo",
     "demo:rp": "vite --config demo/rp/vite.config.ts demo/rp",
-    "e2e": "node e2e/oidc.e2e.mjs"
+    "e2e": "node e2e/oidc.e2e.mjs",
+    "e2e:live": "node e2e/live.e2e.mjs"
   },
   "peerDependencies": {
     "@better-auth/core": ">=1.7.28 <1.8",
