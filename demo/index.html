@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AirAccount 本地演示</title>
+    <style>
+      body { font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; max-width: 720px; margin: 0 auto; padding: 16px; color: #222; }
+      .banner { background: #fff3cd; border: 1px solid #e0a800; border-radius: 6px; padding: 10px 12px; font-weight: 600; margin-bottom: 16px; }
+      fieldset { border: 1px solid #ddd; border-radius: 6px; margin-bottom: 16px; }
+      legend { font-weight: 600; padding: 0 6px; }
+      label { display: block; margin: 8px 0 4px; font-size: 14px; }
+      input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #ccc; border-radius: 4px; }
+      button { margin: 8px 8px 0 0; padding: 6px 14px; border: 1px solid #888; border-radius: 4px; background: #fff; cursor: pointer; }
+      button:hover { background: #f0f0f0; }
+      #session { background: #f6f8fa; border-radius: 6px; padding: 8px 12px; font-size: 14px; white-space: pre-wrap; }
+      #log { background: #111; color: #0f0; border-radius: 6px; padding: 8px 12px; font-size: 12px; max-height: 260px; overflow: auto; white-space: pre-wrap; }
+      .err { color: #ff7b7b; }
+    </style>
+  </head>
+  <body>
+    <h1>AirAccount 本地演示</h1>
+    <p class="banner">演示环境：假 KMS（https://kms.fake）、rpId=localhost、内存数据库 —— 不会生成真实链上账户。</p>
+
+    <fieldset>
+      <legend>邮箱 + 密码</legend>
+      <label for="email">邮箱</label>
+      <input id="email" type="email" value="demo@example.com" />
+      <label for="password">密码</label>
+      <input id="password" type="password" value="password-123456" />
+      <label for="name">姓名</label>
+      <input id="name" type="text" value="Demo" />
+      <button id="btn-signup">注册</button>
+      <button id="btn-signin">登录</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>当前会话</legend>
+      <div id="session">加载中…</div>
+    </fieldset>
+
+    <fieldset>
+      <legend>AirAccount Passkey</legend>
+      <button id="btn-register">绑定 AirAccount Passkey</button>
+      <button id="btn-signin-passkey">用 AirAccount Passkey 登录</button>
+      <button id="btn-status">查看状态（/airaccount/status）</button>
+      <button id="btn-signout">退出</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>日志</legend>
+      <div id="log"></div>
+    </fieldset>
+
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>

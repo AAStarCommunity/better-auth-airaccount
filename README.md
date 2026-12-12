@@ -153,3 +153,14 @@ Creating the on-chain smart account (passkey-at-birth) and 2-of-3 guardian recov
 - KMS key derivation is asynchronous (`Status` becomes `ready` later). Phase 1 only stores the key id; anything that signs with the key (phase 2) must wait for `ready` first.
 - The table layout is not stable before 1.0. There is no migration path between 0.x versions; this package has not been deployed anywhere yet.
 - Passkeys registered before this plugin (for example by YetAnotherAA) are not known to it: their public keys live only in the KMS. They need to be registered again, or imported once the KMS exposes a read-only public-key lookup.
+
+## 本地演示
+
+`demo/` 目录是一个本地浏览器演示：Vite dev server（端口 5199）把 `/api/auth/*` 转发给一个内存数据库 + 假 KMS 的 Better Auth 实例，页面用 `airAccountClient()` 走完整的注册 / 绑定 / 登录流程。演示使用假 KMS 和 `rpId: "localhost"`，不会生成真实链上账户。
+
+```sh
+pnpm install
+pnpm demo
+```
+
+打开 http://localhost:5199 ，按按钮顺序操作：邮箱密码注册 → 绑定 AirAccount Passkey → 退出 → 用 AirAccount Passkey 登录 → 查看状态。绑定和登录需要支持平台认证器（passkey）的浏览器，例如 Chrome / Safari（Touch ID）。

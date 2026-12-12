@@ -274,6 +274,24 @@ describe("airAccount plugin", () => {
     expect(verifyRes.setCookie).toBeNull();
   });
 
+  it("同在 aastar.io 下的兄弟子域名（演示站）发来的断言和登记都被拒绝", async () => {
+    const ctx = createTestAuth();
+    const cookie = await signUp(ctx.auth, "ada@example.com");
+    const authenticator = createSoftAuthenticator();
+    const sibling = "https://demo.aastar.io";
+    expect(BASE_URL).not.toBe(sibling);
+
+    const rejected = await fullRegister(ctx, cookie, authenticator, { origin: sibling });
+    expect(rejected.verifyRes.status).toBe(400);
+    expect(ctx.db["airAccountPasskey"]).toHaveLength(0);
+
+    const registered = await fullRegister(ctx, cookie, authenticator);
+    expect(registered.verifyRes.status).toBe(200);
+    const { verifyRes } = await fullSignIn(ctx, authenticator, { origin: sibling });
+    expect(verifyRes.status).toBe(401);
+    expect(verifyRes.setCookie).toBeNull();
+  });
+
   it("rpId 为 evil.example 的断言被拒绝", async () => {
     const ctx = createTestAuth();
     const cookie = await signUp(ctx.auth, "ada@example.com");
