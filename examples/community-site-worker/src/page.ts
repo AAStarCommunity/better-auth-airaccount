@@ -48,7 +48,8 @@ export function communityPage(user: SessionUser | undefined, issuer: string, err
 <main data-origin="${escapeHtml(passport.origin)}">
   <span class="badge">测试环境</span>
   <h1>Cos72 社区站（演示）</h1>
-  <p>本站用 AirAccount 登录：登录由 ${escapeHtml(passport.host)} 完成，本站只拿到你的匿名 ID 和（你同意后的）钱包地址</p>
+  <p>这是一个<strong>演示站</strong>：只用来展示「社区网站接入 AirAccount 登录」是什么样子，不是 Cos72 的正式站点，数据随时可能清空。</p>
+  <p>本站用 AirAccount 登录：登录由 ${escapeHtml(passport.host)} 完成，本站只拿到你的用户 ID（不含邮箱）和（你同意后的）钱包地址。</p>
   ${user ? `<dl>
     <dt>userId</dt><dd>${escapeHtml(user.id)}</dd>
     <dt>名字</dt><dd>${escapeHtml(user.name)}</dd>

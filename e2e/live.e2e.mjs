@@ -154,7 +154,9 @@ try {
     assert(user?.id === firstUserId, `passkey sign-in mapped to ${user?.id}, expected ${firstUserId}`);
     await sleep(3_000);
     const res = await fetch("https://api.resend.com/emails?limit=5", { headers: { Authorization: `Bearer ${KEY}` } });
-    const { data = [] } = await res.json();
+    assert(res.ok, `Resend list failed (${res.status}): cannot prove no mail was sent`);
+    const { data } = await res.json();
+    assert(Array.isArray(data), "Resend list returned no data array");
     assert(!data.some((m) => (m.to ?? []).includes(EMAIL) && Date.parse(m.created_at) >= since - 1_000), "a sign-in mail was sent during passkey sign-in");
   });
 
