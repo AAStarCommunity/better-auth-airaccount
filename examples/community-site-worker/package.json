@@ -1,0 +1,23 @@
+{
+  "name": "cos72-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --port 5299 --var BETTER_AUTH_URL:http://localhost:5299",
+    "deploy": "wrangler deploy",
+    "db:generate": "node scripts/generate-migrations.ts",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@better-auth/core": "1.7.28",
+    "better-auth": "1.7.28"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261207.1",
+    "@types/node": "24.19.4",
+    "typescript": "5.9.3",
+    "wrangler": "4.171.0"
+  }
+}

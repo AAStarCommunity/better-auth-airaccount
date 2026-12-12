@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cos72-demo",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "routes": [{ "pattern": "cos72.aastar.io", "custom_domain": true }],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cos72-demo",
+      "database_id": "13e0a0ab-e4c6-4c43-beab-8981bce453e2"
+    }
+  ],
+  "vars": {
+    "BETTER_AUTH_URL": "https://cos72.aastar.io",
+    "AIRACCOUNT_ISSUER": "https://passport.aastar.io",
+    "AIRACCOUNT_CLIENT_ID": "airaccount-demo-web"
+  }
+}
