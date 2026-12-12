@@ -3,6 +3,14 @@
   "version": "0.1.0-alpha.0",
   "description": "Better Auth plugin: sign in with an AirAccount passkey (rpId aastar.io) whose on-chain key lives in a KMS TEE",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AAStarCommunity/better-auth-airaccount.git"
+  },
+  "homepage": "https://github.com/AAStarCommunity/better-auth-airaccount#readme",
+  "bugs": {
+    "url": "https://github.com/AAStarCommunity/better-auth-airaccount/issues"
+  },
   "type": "module",
   "exports": {
     ".": {
@@ -15,7 +23,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
