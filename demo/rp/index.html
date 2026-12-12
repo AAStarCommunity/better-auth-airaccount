@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>社区站 · 用 AirAccount 登录</title>
+    <style>
+      body { font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; max-width: 720px; margin: 0 auto; padding: 16px; color: #222; }
+      .banner { background: #e7f1ff; border: 1px solid #8eb6e8; border-radius: 6px; padding: 10px 12px; font-weight: 600; margin-bottom: 16px; }
+      fieldset { border: 1px solid #ddd; border-radius: 6px; margin-bottom: 16px; }
+      legend { font-weight: 600; padding: 0 6px; }
+      button { margin: 8px 8px 0 0; padding: 6px 14px; border: 1px solid #888; border-radius: 4px; background: #fff; cursor: pointer; }
+      button:hover { background: #f0f0f0; }
+      #session { background: #f6f8fa; border-radius: 6px; padding: 8px 12px; font-size: 14px; white-space: pre-wrap; }
+      #log { background: #111; color: #0f0; border-radius: 6px; padding: 8px 12px; font-size: 12px; max-height: 200px; overflow: auto; white-space: pre-wrap; }
+      .err { color: #ff7b7b; }
+    </style>
+  </head>
+  <body>
+    <h1>社区站</h1>
+    <p class="banner">这是「社区站」演示：本站不签发通行证，只用 AirAccount 登录。</p>
+
+    <fieldset>
+      <legend>登录</legend>
+      <button id="btn-signin">用 AirAccount 登录</button>
+      <button id="btn-signout">退出</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>当前用户</legend>
+      <div id="session">加载中…</div>
+    </fieldset>
+
+    <fieldset>
+      <legend>日志</legend>
+      <div id="log"></div>
+    </fieldset>
+
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>

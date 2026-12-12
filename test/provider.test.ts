@@ -1,8 +1,10 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import type { GenericEndpointContext } from "@better-auth/core";
+import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import { runWithEndpointContext } from "@better-auth/core/context";
 import { betterAuth, type Account } from "better-auth";
 import { createAuthClient } from "better-auth/client";
 import { memoryAdapter, type MemoryDB } from "better-auth/adapters/memory";
+import { parseAdditionalUserInputFromProviderProfile, parseUserInput } from "better-auth/db";
 import { genericOAuth } from "better-auth/plugins";
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -240,6 +242,37 @@ describe("airAccountProvider", () => {
     expect(db.user).toMatchObject([{ id, ...LOCAL_PROFILE }]);
     expect(db.account).toMatchObject([{ providerId: "credential", userId: id }]);
     expect(db.session).toHaveLength(sessions);
+  });
+
+  it("protects demo fields from input and syncs account creation and subsequent logins", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+      issuer: AIRACCOUNT_ISSUER,
+      authorization_endpoint: `${AIRACCOUNT_ISSUER}/authorize`,
+      token_endpoint: `${AIRACCOUNT_ISSUER}/token`,
+      jwks_uri: `${AIRACCOUNT_ISSUER}/jwks`,
+      id_token_signing_alg_values_supported: ["RS256"],
+    }));
+    const { auth } = await import("../demo/rp/auth.js");
+    const context = await auth.$context;
+    const wallet = { walletAddress: ADDRESS, chainId: "8453" };
+    for (const [key, value] of Object.entries(wallet)) {
+      expect(() => parseUserInput(context.options, { [key]: value }, "update")).toThrow(/not allowed/);
+    }
+    expect(parseAdditionalUserInputFromProviderProfile(context.options, wallet, "create")).toEqual({});
+    expect(parseAdditionalUserInputFromProviderProfile(context.options, wallet, "update")).toEqual({});
+
+    // Exercise the persistence hooks after the OAuth verification boundary.
+    const adapter = context.internalAdapter;
+    const claims = { iss: AIRACCOUNT_ISSUER, sub: "user-1" };
+    await runWithEndpointContext({ context: context as unknown as AuthContext, path: "/callback/:id" }, async () => {
+      const { user, account } = await adapter.createOAuthUser(
+        { name: "User", email: EMAIL, emailVerified: false },
+        { providerId: "airaccount", accountId: claims.sub, idToken: unsignedJwt({ ...claims, wallet_address: ADDRESS, chain_id: 8453 }) },
+      );
+      expect(await adapter.findUserById(user.id)).toMatchObject(wallet);
+      await adapter.updateAccount(account.id, { idToken: unsignedJwt(claims) });
+      expect(await adapter.findUserById(user.id)).toMatchObject({ walletAddress: null, chainId: null });
+    });
   });
 });
 

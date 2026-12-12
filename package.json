@@ -34,7 +34,9 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "demo": "vite --config demo/vite.config.ts demo"
+    "demo": "vite --config demo/vite.config.ts demo",
+    "demo:rp": "vite --config demo/rp/vite.config.ts demo/rp",
+    "e2e": "node e2e/oidc.e2e.mjs"
   },
   "peerDependencies": {
     "@better-auth/core": ">=1.7.28 <1.8",
@@ -48,6 +50,7 @@
     "@better-auth/core": "1.7.28",
     "@types/node": "24.10.1",
     "better-auth": "1.7.28",
+    "playwright": "1.66.0",
     "typescript": "5.9.3",
     "vite": "7.3.8",
     "vitest": "3.2.4"
