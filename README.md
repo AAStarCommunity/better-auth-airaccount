@@ -148,11 +148,77 @@ Creating the on-chain smart account (passkey-at-birth) and 2-of-3 guardian recov
 
 ## Known limitations
 
+- **RP discovery (Better Auth 1.7.28)**. Setting `discoveryHeaders` limits discovery redirects to the same origin. `GenericOAuthConfig` has no custom discovery fetch or expected-issuer option. Better Auth checks the signed token's `iss` against the discovered issuer, and this helper checks the same claim against the normalized configured issuer. A mismatch fails login, but the check happens after discovery and code exchange. Only use a trusted discovery URL and control the endpoints and JWKS URI that it publishes.
+- **Direct ID tokens (Better Auth 1.7.28)**. The OAuth core has a `disableIdTokenSignIn` option, but `genericOAuth` does not expose or forward it. Both `/sign-in/social` and `/link-social` accept a direct `idToken` with a caller-supplied optional nonce. Use a separate `client_id` for each site. For code-only deployments, reject AirAccount requests containing `idToken` on both routes in server middleware. Keep the authorization-code flow with PKCE and server-generated nonce binding.
 - If the KMS completes a registration but the transactional write of the passkey + account rows then fails (500 `REGISTRATION_PERSIST_FAILED`), the KMS keeps a key that no row points to. Nothing can sign with it without that passkey, but the key cannot be recycled and is not cleaned up.
 - On Cloudflare D1 the Better Auth Kysely adapter has no interactive transactions, so the two registration writes are not atomic there. If the Worker stops between them, a passkey row without an account binding remains: it cannot sign in (sign-in and wallet claims require the binding), but it blocks registering the same credential again until it is removed.
 - KMS key derivation is asynchronous (`Status` becomes `ready` later). Phase 1 only stores the key id; anything that signs with the key (phase 2) must wait for `ready` first.
 - The table layout is not stable before 1.0. There is no migration path between 0.x versions; this package has not been deployed anywhere yet.
 - Passkeys registered before this plugin (for example by YetAnotherAA) are not known to it: their public keys live only in the KMS. They need to be registered again, or imported once the KMS exposes a read-only public-key lookup.
+
+## Relying party: add "Sign in with AirAccount"
+
+This package's server plugin runs **inside Passport**. A community site does not embed that plugin. It adds AirAccount the same way it adds "Sign in with Google": Better Auth's `genericOAuth` plugin, plus one provider config.
+
+Until Better Auth ships a built-in AirAccount provider, use this helper. After it is upstream, delete the helper and switch to the built-in provider; keep `providerId: "airaccount"`.
+
+```ts
+import { betterAuth } from "better-auth";
+import { genericOAuth } from "better-auth/plugins";
+import { airAccountProvider } from "@aastar/better-auth-airaccount/provider";
+export const auth = betterAuth({ plugins: [genericOAuth({ config: [airAccountProvider({
+  clientId: process.env.AIRACCOUNT_CLIENT_ID!, clientSecret: process.env.AIRACCOUNT_CLIENT_SECRET })] })] });
+```
+
+`issuer` defaults to `https://passport.aastar.io`. The helper strips trailing slashes and rejects queries and fragments. It always sets `requireIdTokenVerification: true`. Better Auth skips the provider if discovery lacks a usable issuer or JWKS URI. `scopes` default to `openid` and `wallet`, and PKCE defaults to on. On Better Auth 1.7 the button is `authClient.signIn.social({ provider: "airaccount", callbackURL: "/" })`.
+
+Passport supplies `sub` without an email. For Better Auth's required email field, the helper takes the first 32 lowercase hex characters of SHA-256 over UTF-8 `issuer + "\n" + sub` and appends `@airaccount.invalid`. It uses the normalized issuer and the original case-sensitive subject, and always reports `emailVerified: false`. **Reserve `airaccount.invalid`** by rejecting it case-insensitively at every other registration and email-change entry point. Never add `airaccount` to `account.accountLinking.trustedProviders` for automatic linking. Use explicit linking after reauthentication.
+
+### Displaying wallet claims
+
+With the `wallet` scope, Passport may include `wallet_address` and `chain_id`. The provider enables `overrideUserInfo` so the authorization-code flow refreshes the profile on each login, including the name and email. Missing or invalid wallet fields become `null` independently. Addresses require `0x` followed by 40 hex digits. Chain IDs must be positive integers and are stored as decimal strings.
+
+Use the following pattern from [demo/rp/auth.ts](demo/rp/auth.ts) to show these fields on the session user. Better Auth 1.7.28 filters `input: false` fields from both client input and OAuth profile mapping. The account hooks copy claims from the ID token that Better Auth just verified. Keep `account.updateAccountOnSignIn` enabled (the default) so repeat logins also run the update hook.
+
+```ts
+import type { GenericEndpointContext } from "@better-auth/core";
+import { betterAuth, type Account } from "better-auth";
+import { genericOAuth } from "better-auth/plugins";
+import { airAccountProvider, airAccountWalletFromAccount } from "@aastar/better-auth-airaccount/provider";
+
+async function syncWallet(account: Account, ctx: GenericEndpointContext | null) {
+  if (!ctx || !["/callback/:id", "/sign-in/social", "/link-social"].includes(ctx.path)) return;
+  const wallet = airAccountWalletFromAccount(account);
+  if (wallet) await ctx.context.internalAdapter.updateUser(account.userId, wallet);
+}
+
+export const auth = betterAuth({
+  // Include your database configuration here.
+  user: {
+    additionalFields: {
+      walletAddress: { type: "string", required: false, input: false },
+      chainId: { type: "string", required: false, input: false },
+    },
+  },
+  databaseHooks: {
+    account: { create: { after: syncWallet }, update: { after: syncWallet } },
+  },
+  plugins: [genericOAuth({ config: [airAccountProvider({
+    clientId: process.env.AIRACCOUNT_CLIENT_ID!,
+    clientSecret: process.env.AIRACCOUNT_CLIENT_SECRET,
+  })] })],
+});
+```
+
+`airAccountWalletFromAccount` requires `providerId === "airaccount"` and decodes `account.idToken` without verifying its signature or freshness. **Wallet fields are display data and do not prove ownership.** For asset or permission decisions, verify the current wallet binding and authorization on the server using trusted, up-to-date data.
+
+### Run the community demo
+
+```sh
+pnpm demo:rp
+```
+
+`demo/rp` is a separate in-memory community site on http://localhost:5299 (`AIRACCOUNT_ISSUER` defaults to `http://localhost:8787`, `AIRACCOUNT_CLIENT_ID` to `airaccount-demo-web`).
 
 ## 本地演示
 
@@ -164,3 +230,11 @@ pnpm demo
 ```
 
 打开 http://localhost:5199 ，按按钮顺序操作：邮箱密码注册 → 绑定 AirAccount Passkey → 退出 → 用 AirAccount Passkey 登录 → 查看状态。绑定和登录需要支持平台认证器（passkey）的浏览器，例如 Chrome / Safari（Touch ID）。
+
+## 跨站浏览器 E2E
+
+`pnpm e2e` 在本机起五样东西：回环收信、回环假 KMS、idoris-passport（`AIRACCOUNT=on`，wrangler dev + 本地 D1，`localhost:8787`）、社区站（`demo/rp`，`localhost:5299`），以及带 CDP 虚拟认证器的 Chromium。`PASSPORT_DIR` 指向带 AirAccount 支持的 idoris-passport 检出（默认 `../../iDoris-ai/idoris-passport-airaccount`）。
+
+每次运行都为 D1 迁移和 Wrangler 开发服务器指定同一个临时持久化目录，通过 `--var` 传入测试变量。脚本跳过 Passport 检出目录中的本地变量文件，退出时只清理本次创建的临时目录。
+
+用例覆盖邮箱验证码登录、绑定 Passkey、清除 cookie 后用 Passkey 登录同一用户，以及新浏览器缺少 Passkey 时的错误提示。第 4 步检查社区站无法跨域读取 Passport 登录选项，再独立获取挑战并在社区站发起 WebAuthn。若浏览器返回断言，Passport 必须以 401 拒绝。最后要求 Passport 会话查询返回 HTTP 200 和 JSON `null`。失败时截图在 `e2e/artifacts/`。
