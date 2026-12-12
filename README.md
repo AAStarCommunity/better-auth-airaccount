@@ -6,7 +6,7 @@ The plugin is designed to run inside an identity provider — AAStar's Passport 
 
 ## Integration（社区网站接入）
 
-Status: test release (Sepolia, `0.1.0-alpha`). The live overview, the list of connected sites and an interactive prompt generator are at **https://passport.aastar.io**. A working community site: **https://cos72.aastar.io** (demo only).
+Status: test release (Sepolia, `0.1.0-alpha`). The live overview, the list of connected sites and an interactive prompt generator are at **https://passport.aastar.io**. A working community site: **https://cos72.aastar.io** (demo only). For now `wallet_address` is returned only for people who already have an AirAccount; creating one from Passport is not live yet.
 
 1. **Apply.** Sign in at https://passport.aastar.io/apply and submit your community's name, description, website and callback URL (`https://<your-site>/api/auth/callback/airaccount` for Better Auth sites). An admin reviews it and emails you a `client_id`.
 2. **Hand it to an AI.** Give your coding assistant the prompt below (or generate it on the home page with your `client_id` filled in).
