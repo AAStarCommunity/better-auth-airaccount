@@ -1,6 +1,6 @@
 {
   "name": "@aastar/better-auth-airaccount",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Better Auth plugin: sign in with an AirAccount passkey (rpId aastar.io) whose on-chain key lives in a KMS TEE",
   "license": "Apache-2.0",
   "repository": {
