@@ -46,6 +46,9 @@ function safeFetchOptions(fetchOptions?: AirAccountActionOptions): Record<string
  * - `registerAirAccount()` — requires an existing session (Passport rule:
  *   a passkey never creates a user).
  * - `signInWithAirAccount()` — no session needed, creates one on success.
+ *
+ * and `deleteAirAccountPasskey()`, which removes one of the user's passkeys and
+ * ends their other sessions.
  */
 export const airAccountClient = () => {
   return {
@@ -88,6 +91,16 @@ export const airAccountClient = () => {
         if (verified.data) $store.notify("$sessionSignal");
         return verified;
       },
+      deleteAirAccountPasskey: async (
+        { credentialId }: { credentialId: string },
+        fetchOptions?: AirAccountActionOptions,
+      ) =>
+        $fetch("/airaccount/passkeys/delete", {
+          method: "POST",
+          body: { credentialId },
+          throw: false,
+          ...safeFetchOptions(fetchOptions),
+        }),
     }),
   };
 };

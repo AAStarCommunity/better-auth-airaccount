@@ -96,6 +96,38 @@ export const auth = betterAuth({
 
 `rpId` defaults to `"aastar.io"` and **production deployments must keep that default** — the rpId is the security boundary of every AirAccount passkey. Overriding it (e.g. `"localhost"`) is only for local development.
 
+### Login-only mode
+
+With `loginOnly: true` a passkey is only a sign-in method. The plugin creates the registration challenge and verifies the response itself, never calls the KMS, and stores `kmsEndpoint` and `kmsKeyId` as `null`. Such a passkey has no address, so it never produces wallet claims. Only ES256 (P-256) keys are accepted, because that is what a KMS wallet created later from the stored public key would need. `loginOnly` cannot be combined with `kms`, and a challenge made in one mode is rejected in the other.
+
+```ts
+airAccount({
+  loginOnly: true,
+  origins: ["https://passport.idoris.ai"],
+  // Origins outside the rpId (aastar.io) must also be listed here, exactly.
+  relatedOrigins: ["https://passport.idoris.ai"],
+  // Adding or deleting a passkey needs a session at most 10 minutes old.
+  registrationFreshAgeSeconds: 600,
+  onPasskeyAdded: async ({ user, createdAt }, ctx) => {
+    await sendPasskeyAddedMail(user.email, createdAt, ctx.request?.headers.get("accept-language"));
+  },
+  onPasskeyRemoved: async ({ user, removedAt }, ctx) => {
+    await sendPasskeyRemovedMail(user.email, removedAt, ctx.request?.headers.get("accept-language"));
+  },
+});
+```
+
+- **`relatedOrigins`** uses [WebAuthn Related Origin Requests](https://www.w3.org/TR/webauthn-3/#sctn-related-origins). Entries must be bare `https` origins without wildcards and must also be in `origins`. The rpId has to agree: `https://aastar.io/.well-known/webauthn` must return the following as `application/json`, or browsers refuse the ceremony. In KMS mode, set `kms.origin` to an origin on the rpId if `origins[0]` is a related origin.
+
+  ```json
+  { "origins": ["https://passport.idoris.ai"] }
+  ```
+
+- **`registrationFreshAgeSeconds`** applies to `/airaccount/register/*` and `/airaccount/passkeys/delete`, on top of Better Auth's `session.freshAge`. An older session gets 403 `SESSION_NOT_FRESH`. Works in both modes; unset means no extra limit.
+- **`onPasskeyAdded` / `onPasskeyRemoved`** are awaited after the change is stored, in both modes. If one throws, the request still succeeds and only the error name is logged; catch errors in the callback to log more. In login-only mode `/unlink-account` refuses a passkey (`PASSKEY_UNLINK_NOT_ALLOWED`); delete it with `/airaccount/passkeys/delete`. In KMS mode `/unlink-account` still works as before: it does not call `onPasskeyRemoved` or revoke sessions.
+
+Existing databases need a migration that makes `airAccountPasskey.kmsEndpoint` and `airAccountPasskey.kmsKeyId` nullable. SQLite and D1 cannot drop `NOT NULL` from a column, so rebuild the table there: create the new table, copy the rows, replace the old one, and keep the unique constraint, foreign key and index.
+
 ### Wallet claims
 
 `airAccountWalletClaims(getAuth)` returns a claims function compatible with `@better-auth/oauth-provider`'s `customIdTokenClaims` / `customUserInfoClaims`. It returns `{}` unless the granted scopes contain `"wallet"` (`WALLET_SCOPE`), in which case it returns `{ wallet_address, chain_id }` from the user's first AirAccount passkey that has an on-chain address. In phase 1 `address` is always empty, so the claims are empty until phase 2 fills it in.
@@ -116,19 +148,23 @@ await authClient.registerAirAccount();
 
 // No session needed; creates one on success:
 await authClient.signInWithAirAccount();
+
+// Deletes one of the user's passkeys and ends their other sessions:
+await authClient.deleteAirAccountPasskey({ credentialId });
 ```
 
 ## Endpoints
 
 | Method | Path | Session | Description |
 | --- | --- | --- | --- |
-| POST | `/airaccount/register/options` | required (fresh) | Calls KMS `BeginRegistration`, returns `{ challengeId, options }` |
-| POST | `/airaccount/register/verify` | required (fresh) | Verifies the registration locally, calls KMS `CompleteRegistration`, stores the passkey |
+| POST | `/airaccount/register/options` | required (fresh) | Calls KMS `BeginRegistration` (not in login-only mode), returns `{ challengeId, options }` |
+| POST | `/airaccount/register/verify` | required (fresh) | Verifies the registration locally, calls KMS `CompleteRegistration` (not in login-only mode), stores the passkey |
 | POST | `/airaccount/sign-in/options` | no | Returns discoverable-credential authentication options `{ challengeId, options }` |
 | POST | `/airaccount/sign-in/verify` | no | Verifies the assertion locally, creates a session + `set-cookie` |
 | GET | `/airaccount/status` | required | Lists the current user's passkeys (no public key / counter) |
+| POST | `/airaccount/passkeys/delete` | required (fresh) | Body `{ credentialId }`. Deletes the user's passkey and its account row, even if it is their only account, then revokes all their other sessions |
 
-`/airaccount/register/*` and `/airaccount/sign-in/*` are rate-limited to 10 requests per 60 seconds by default. Error codes are exported as `AIRACCOUNT_ERROR_CODES`.
+`/airaccount/register/*`, `/airaccount/sign-in/*` and `/airaccount/passkeys/delete` are rate-limited to 10 requests per 60 seconds by default. Error codes are exported as `AIRACCOUNT_ERROR_CODES`.
 
 ### Rate limiting in production
 
@@ -160,9 +196,9 @@ The plugin adds one model, `airAccountPasskey`:
 | `publicKey` | string | base64url-encoded COSE public key |
 | `counter` | number | WebAuthn signature counter |
 | `transports` | string \| null | comma-separated |
-| `userHandle` | string | the KMS `Options.user.id` at registration; must be echoed in every sign-in assertion |
-| `kmsEndpoint` | string | KMS base URL used at registration |
-| `kmsKeyId` | string | `KeyId` returned by KMS `CompleteRegistration` |
+| `userHandle` | string | the KMS `Options.user.id` at registration (32 random bytes in login-only mode); must be echoed in every sign-in assertion |
+| `kmsEndpoint` | string \| null | KMS base URL used at registration; null for a login-only passkey |
+| `kmsKeyId` | string \| null | `KeyId` returned by KMS `CompleteRegistration`; null for a login-only passkey |
 | `address` | string \| null | on-chain address (empty in phase 1) |
 | `chainId` | number \| null | on-chain chain id (empty in phase 1) |
 | `createdAt` | date | |
@@ -171,7 +207,7 @@ A successful registration also creates an `account` row with `providerId: "airac
 
 ## Why the rpId must be under `aastar.io`
 
-The WebAuthn `rpId` is the security boundary of a passkey: any origin under the rpId (e.g. `https://cos72.aastar.io` for rpId `aastar.io`) can invoke ceremonies for it, and no other site can. Fixing the rpId to `aastar.io` means every AAStar service shares one credential namespace while unrelated domains are cryptographically excluded. Other domains that want AirAccount sign-in should federate through Passport over OIDC rather than minting their own rpId.
+The WebAuthn `rpId` is the security boundary of a passkey: any origin under the rpId (e.g. `https://cos72.aastar.io` for rpId `aastar.io`) can invoke ceremonies for it, and no other site can unless `aastar.io` lists it as a related origin (see [Login-only mode](#login-only-mode)). Fixing the rpId to `aastar.io` means every AAStar service shares one credential namespace while unrelated domains are cryptographically excluded. Other domains that want AirAccount sign-in should federate through Passport over OIDC rather than minting their own rpId.
 
 ## Phase 2 (not implemented yet)
 
