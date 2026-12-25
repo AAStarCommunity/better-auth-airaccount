@@ -20,10 +20,10 @@ export interface SoftCredential {
 }
 
 export interface SoftAuthenticator {
-  /** 按 creation options 生成新凭据。origin 写进 clientDataJSON，默认 "https://cos72.aastar.io"；rpId 默认取 options.rp.id。fmt 写入 attestationObject，默认 "none"（attStmt 仍为空 map）。crossOrigin 写入 clientDataJSON，默认 false。 */
+  /** 按 creation options 生成新凭据。origin 写进 clientDataJSON，默认 "https://cos72.aastar.io"；rpId 默认取 options.rp.id。fmt 写入 attestationObject，默认 "none"（attStmt 仍为空 map）。crossOrigin 写入 clientDataJSON，默认 false。coseKey 给出时原样写进 authData，代替默认的 ES256 公钥（测其他算法；这种凭据不能用来登录）。 */
   register(
     options: PublicKeyCredentialCreationOptionsJSON,
-    opts?: { origin?: string; rpId?: string; fmt?: string; crossOrigin?: boolean },
+    opts?: { origin?: string; rpId?: string; fmt?: string; crossOrigin?: boolean; coseKey?: CoseKey },
   ): Promise<RegistrationResponseJSON>;
   /** 用已登记的凭据出断言。credentialId 不给时：options.allowCredentials 非空则取其中第一个本认证器认识的，否则取最近登记的一个（可发现凭据）。每次调用 counter 先 +1 再写入 authData。crossOrigin 写入 clientDataJSON，默认 false。userHandle 给字符串则覆盖响应字段，给 null 则省略该字段，不给则沿用注册时的 user.id。 */
   authenticate(
@@ -49,6 +49,9 @@ const DEFAULT_ORIGIN = "https://cos72.aastar.io";
 const FLAG_UP = 0x01;
 const FLAG_UV = 0x04;
 const FLAG_AT = 0x40;
+
+/** COSE_Key 的 map 项。 */
+export type CoseKey = Array<[number, number | Uint8Array]>;
 
 type Cbor = number | string | Uint8Array | Array<[Cbor, Cbor]>;
 
@@ -88,8 +91,13 @@ export function createSoftAuthenticator(): SoftAuthenticator {
         flags: FLAG_UP | FLAG_UV | FLAG_AT,
         signCount: 0,
         credentialId: rawId,
-        x,
-        y,
+        coseKey: opts?.coseKey ?? [
+          [1, 2],
+          [3, -7],
+          [-1, 1],
+          [-2, x],
+          [-3, y],
+        ],
       });
       const clientData = clientDataJSON("webauthn.create", options.challenge, origin, crossOrigin);
       stored.push({ credential, privateKey });
@@ -179,8 +187,7 @@ function buildAuthData(input: {
   flags: number;
   signCount: number;
   credentialId?: Uint8Array;
-  x?: Uint8Array;
-  y?: Uint8Array;
+  coseKey?: CoseKey;
 }): Uint8Array {
   const head = concat([
     sha256(utf8(input.rpId)),
@@ -190,22 +197,15 @@ function buildAuthData(input: {
   if (input.credentialId === undefined) {
     return head;
   }
-  if (input.x === undefined || input.y === undefined) {
+  if (input.coseKey === undefined) {
     throw new Error("credential public key is required at registration");
   }
-  const coseKey = encodeCbor([
-    [1, 2],
-    [3, -7],
-    [-1, 1],
-    [-2, input.x],
-    [-3, input.y],
-  ]);
   return concat([
     head,
     new Uint8Array(16),
     uint16be(input.credentialId.length),
     input.credentialId,
-    coseKey,
+    encodeCbor(input.coseKey),
   ]);
 }
 

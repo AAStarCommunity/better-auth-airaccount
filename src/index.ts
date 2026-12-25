@@ -1,3 +1,5 @@
+import type { GenericEndpointContext } from "@better-auth/core";
+import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import type { BetterAuthPlugin } from "better-auth";
 import {
   APIError,
@@ -12,6 +14,7 @@ import { generateRandomString } from "better-auth/crypto";
 import { getCurrentAdapter, runWithTransaction } from "@better-auth/core/context";
 import {
   generateAuthenticationOptions,
+  generateRegistrationOptions,
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
   type AuthenticationResponseJSON,
@@ -20,8 +23,14 @@ import {
   type PublicKeyCredentialCreationOptionsJSON,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
-import { decodeAttestationObject, decodeClientDataJSON, isoBase64URL } from "@simplewebauthn/server/helpers";
-import { nonEmptyString, objectRecord, objectSchema, type Check } from "./validate.js";
+import {
+  cose,
+  decodeAttestationObject,
+  decodeClientDataJSON,
+  decodeCredentialPublicKey,
+  isoBase64URL,
+} from "@simplewebauthn/server/helpers";
+import { boundedString, nonEmptyString, objectRecord, objectSchema, type Check } from "./validate.js";
 
 export const AIRACCOUNT_ERROR_CODES = {
   SESSION_REQUIRED: {
@@ -72,6 +81,22 @@ export const AIRACCOUNT_ERROR_CODES = {
     code: "USER_NOT_FOUND",
     message: "User not found",
   },
+  PASSKEY_NOT_FOUND: {
+    code: "PASSKEY_NOT_FOUND",
+    message: "Passkey not found",
+  },
+  PASSKEY_DELETE_FAILED: {
+    code: "PASSKEY_DELETE_FAILED",
+    message: "Deleting the passkey failed",
+  },
+  PASSKEY_UNLINK_NOT_ALLOWED: {
+    code: "PASSKEY_UNLINK_NOT_ALLOWED",
+    message: "Delete this passkey with /airaccount/passkeys/delete",
+  },
+  SESSION_REVOKE_FAILED: {
+    code: "SESSION_REVOKE_FAILED",
+    message: "The passkey was deleted, but not every other session could be revoked",
+  },
 } as const;
 
 export interface AirAccountKmsOptions {
@@ -88,6 +113,24 @@ export interface AirAccountKmsOptions {
   fetch?: typeof fetch;
 }
 
+export interface AirAccountPasskeyUser {
+  id: string;
+  email: string;
+  name: string;
+}
+
+export interface AirAccountPasskeyAddedEvent {
+  user: AirAccountPasskeyUser;
+  credentialId: string;
+  createdAt: Date;
+}
+
+export interface AirAccountPasskeyRemovedEvent {
+  user: AirAccountPasskeyUser;
+  credentialId: string;
+  removedAt: Date;
+}
+
 export interface AirAccountOptions {
   /**
    * WebAuthn rpId. Default "aastar.io". Production must keep the default:
@@ -97,6 +140,29 @@ export interface AirAccountOptions {
   rpId?: string;
   /** Allowed WebAuthn origins. Required, at least one, https (localhost excepted). */
   origins: string[];
+  /**
+   * Entries of `origins` that are allowed although they are not on the rpId
+   * (WebAuthn Related Origin Requests). Exact https origins, no wildcards. The
+   * rpId must list them in its /.well-known/webauthn file.
+   */
+  relatedOrigins?: string[];
+  /**
+   * Register passkeys for sign-in only: ES256, verified locally, never calls
+   * the KMS and stores no KMS key. Cannot be combined with `kms`. Default false.
+   */
+  loginOnly?: boolean;
+  /**
+   * Maximum age in seconds of the session that adds or deletes a passkey, on
+   * top of Better Auth's own `session.freshAge`. Default: no extra limit.
+   */
+  registrationFreshAgeSeconds?: number;
+  /**
+   * Called and awaited after a passkey was stored. A failure is logged and
+   * does not fail the request. `ctx.request` is the incoming request.
+   */
+  onPasskeyAdded?: (event: AirAccountPasskeyAddedEvent, ctx: GenericEndpointContext) => Promise<void>;
+  /** Same as `onPasskeyAdded`, after /airaccount/passkeys/delete removed a passkey. */
+  onPasskeyRemoved?: (event: AirAccountPasskeyRemovedEvent, ctx: GenericEndpointContext) => Promise<void>;
   kms?: AirAccountKmsOptions;
   /** Challenge time-to-live in seconds. Default 300. */
   challengeTtlSeconds?: number;
@@ -110,6 +176,8 @@ const DEFAULT_CHALLENGE_TTL_SECONDS = 300;
 const REGISTER_IDENTIFIER_PREFIX = "airaccount-register:";
 const SIGN_IN_IDENTIFIER_PREFIX = "airaccount-sign-in:";
 const AIRACCOUNT_PROVIDER_ID = "airaccount";
+/** COSE ES256. The KMS wallet only supports P-256, so login-only mode allows nothing else. */
+const COSE_ALG_ES256 = -7;
 /** Per-string-field cap for WebAuthn response fields (base64url payloads). */
 const MAX_FIELD_LENGTH = 16 * 1024;
 
@@ -134,6 +202,13 @@ interface StoredRegistrationChallenge {
   supportedAlgorithms: number[];
 }
 
+interface StoredLoginOnlyRegistrationChallenge {
+  type: "airaccount-login-only-registration";
+  userId: string;
+  challenge: string;
+  userHandle: string;
+}
+
 interface StoredSignInChallenge {
   type: "airaccount-sign-in";
   challenge: string;
@@ -148,8 +223,10 @@ export interface AirAccountPasskeyRow {
   counter: number;
   transports: string | null;
   userHandle: string;
-  kmsEndpoint: string;
-  kmsKeyId: string;
+  /** Null for a login-only passkey. */
+  kmsEndpoint: string | null;
+  /** Null for a login-only passkey: it has no KMS key and no wallet. */
+  kmsKeyId: string | null;
   address: string | null;
   chainId: number | null;
   createdAt: Date;
@@ -169,8 +246,8 @@ const schema = {
       counter: { type: "number", required: true },
       transports: { type: "string", required: false },
       userHandle: { type: "string", required: true },
-      kmsEndpoint: { type: "string", required: true },
-      kmsKeyId: { type: "string", required: true },
+      kmsEndpoint: { type: "string", required: false },
+      kmsKeyId: { type: "string", required: false },
       address: { type: "string", required: false },
       chainId: { type: "number", required: false },
       createdAt: { type: "date", required: true },
@@ -194,6 +271,26 @@ function validateOptions(options: AirAccountOptions, rpId: string): string {
   if (!Array.isArray(options.origins) || options.origins.length === 0) {
     throw new Error("airAccount: options.origins must be a non-empty array");
   }
+  const relatedOrigins = options.relatedOrigins ?? [];
+  if (!Array.isArray(relatedOrigins)) {
+    throw new Error("airAccount: options.relatedOrigins must be an array");
+  }
+  for (const origin of relatedOrigins) {
+    let url: URL | undefined;
+    try {
+      url = new URL(origin);
+    } catch {
+      // Reported below.
+    }
+    // new URL() accepts "*" in a host name, so wildcards need their own check.
+    if (url?.protocol !== "https:" || url.origin !== origin || origin.includes("*")) {
+      throw new Error(`airAccount: options.relatedOrigins entry must be a bare https origin without wildcards: ${origin}`);
+    }
+    if (!options.origins.includes(origin)) {
+      throw new Error(`airAccount: options.relatedOrigins entry must also be in options.origins: ${origin}`);
+    }
+  }
+  const isOnRpId = (hostname: string) => hostname === rpId || hostname.endsWith(`.${rpId}`);
   for (const origin of options.origins) {
     assertSecureUrl(origin, "options.origins entry");
     const url = new URL(origin);
@@ -203,10 +300,20 @@ function validateOptions(options: AirAccountOptions, rpId: string): string {
       throw new Error(`airAccount: options.origins entry must be a bare origin like ${url.origin}: ${origin}`);
     }
     // WebAuthn only lets a page use an rpId that is its own host or a
-    // registrable suffix of it.
-    if (url.hostname !== rpId && !url.hostname.endsWith(`.${rpId}`)) {
+    // registrable suffix of it, unless the rpId lists the origin as related.
+    if (!isOnRpId(url.hostname) && !relatedOrigins.includes(origin)) {
       throw new Error(`airAccount: origin ${origin} is not on rpId ${rpId} or one of its subdomains`);
     }
+  }
+  const { registrationFreshAgeSeconds } = options;
+  if (
+    registrationFreshAgeSeconds !== undefined &&
+    (!Number.isSafeInteger(registrationFreshAgeSeconds) || registrationFreshAgeSeconds <= 0)
+  ) {
+    throw new Error("airAccount: options.registrationFreshAgeSeconds must be a positive integer");
+  }
+  if (options.loginOnly && options.kms !== undefined) {
+    throw new Error("airAccount: options.kms cannot be used with options.loginOnly, which never calls the KMS");
   }
   assertSecureUrl(options.kms?.endpoint ?? DEFAULT_KMS_ENDPOINT, "options.kms.endpoint");
   if (options.kms?.origin !== undefined) {
@@ -218,6 +325,13 @@ function validateOptions(options: AirAccountOptions, rpId: string): string {
   const firstOrigin = options.origins[0];
   if (firstOrigin === undefined) {
     throw new Error("airAccount: options.origins must be a non-empty array");
+  }
+  // The KMS derives the rpId from the Origin header, so a related origin would
+  // give it the wrong one.
+  if (!options.loginOnly && options.kms?.origin === undefined && !isOnRpId(new URL(firstOrigin).hostname)) {
+    throw new Error(
+      `airAccount: options.kms.origin must be set because the default, origins[0] (${firstOrigin}), is not on rpId ${rpId}`,
+    );
   }
   return firstOrigin;
 }
@@ -342,6 +456,75 @@ function assertChallengeIsBase64url(challenge: string): void {
   }
 }
 
+/** ES256 does not fix the curve in COSE, so check that the key really is P-256. */
+function assertP256PublicKey(publicKey: Uint8Array<ArrayBuffer>): void {
+  const key = decodeCredentialPublicKey(publicKey);
+  if (!cose.isCOSEPublicKeyEC2(key) || key.get(cose.COSEKEYS.crv) !== cose.COSECRV.P256) {
+    throw new Error("the credential public key is not on P-256");
+  }
+}
+
+/** The user's passkeys that are still bound to an airaccount account row. */
+async function findBoundPasskeys(ctx: GenericEndpointContext, userId: string): Promise<AirAccountPasskeyRow[]> {
+  const rows = await ctx.context.adapter.findMany<AirAccountPasskeyRow>({
+    model: "airAccountPasskey",
+    where: [{ field: "userId", value: userId }],
+  });
+  const accounts = await ctx.context.adapter.findMany<{ accountId: string }>({
+    model: "account",
+    where: [
+      { field: "userId", value: userId },
+      { field: "providerId", value: AIRACCOUNT_PROVIDER_ID },
+    ],
+  });
+  const boundCredentialIds = new Set(accounts.map((account) => account.accountId));
+  return rows.filter((row) => boundCredentialIds.has(row.credentialId));
+}
+
+function parseTransports(transports: string | null): AuthenticatorTransportFuture[] | undefined {
+  return transports ? (transports.split(",") as AuthenticatorTransportFuture[]) : undefined;
+}
+
+/** Only the error name: a message could carry the credential id or challenge. */
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/**
+ * Ends every session of the user except `currentToken` and returns whether all
+ * deletions went through. One at a time: with secondary storage each deletion
+ * rewrites the user's shared session list.
+ */
+async function revokeOtherSessions(
+  ctx: GenericEndpointContext,
+  userId: string,
+  currentToken: string,
+): Promise<boolean> {
+  const seen = new Set([currentToken]);
+  let ok = true;
+  // listSessions returns one page of rows, so repeat until nothing new shows up.
+  for (;;) {
+    let sessions;
+    try {
+      sessions = await ctx.context.internalAdapter.listSessions(userId, { onlyActiveSessions: true });
+    } catch (error) {
+      ctx.context.logger.error(`airAccount: listing sessions to revoke failed (${errorName(error)})`);
+      return false;
+    }
+    const pending = sessions.filter((session) => !seen.has(session.token));
+    if (pending.length === 0) return ok;
+    for (const { token } of pending) {
+      seen.add(token);
+      try {
+        await ctx.context.internalAdapter.deleteSession(token);
+      } catch (error) {
+        ok = false;
+        ctx.context.logger.error(`airAccount: revoking a session failed (${errorName(error)})`);
+      }
+    }
+  }
+}
+
 export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
   const rpId = options.rpId ?? DEFAULT_RP_ID;
   const defaultKmsOrigin = validateOptions(options, rpId);
@@ -352,6 +535,32 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
   const kmsApiKey = options.kms?.apiKey;
   const kmsOrigin = options.kms?.origin ?? defaultKmsOrigin;
   const challengeTtlSeconds = options.challengeTtlSeconds ?? DEFAULT_CHALLENGE_TTL_SECONDS;
+
+  const loginOnly = options.loginOnly ?? false;
+  const { registrationFreshAgeSeconds, onPasskeyAdded, onPasskeyRemoved } = options;
+
+  function assertRecentSession(createdAt: Date): void {
+    if (registrationFreshAgeSeconds === undefined) return;
+    const age = Date.now() - new Date(createdAt).getTime();
+    if (!(age < registrationFreshAgeSeconds * 1000)) {
+      throw APIError.from("FORBIDDEN", BASE_ERROR_CODES.SESSION_NOT_FRESH);
+    }
+  }
+
+  /** The change is already stored, so a failing callback is only logged. */
+  async function notify<E>(
+    name: string,
+    callback: ((event: E, ctx: GenericEndpointContext) => Promise<void>) | undefined,
+    event: E,
+    ctx: GenericEndpointContext,
+  ): Promise<void> {
+    if (!callback) return;
+    try {
+      await callback(event, ctx);
+    } catch (error) {
+      ctx.context.logger.error(`airAccount: ${name} callback failed (${errorName(error)})`);
+    }
+  }
 
   async function kmsPost<T>(path: string, body: unknown): Promise<T> {
     const response = await kmsFetch(`${kmsEndpoint}${path}`, {
@@ -383,6 +592,37 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
     },
     async (ctx) => {
       const user = ctx.context.session.user;
+      assertRecentSession(ctx.context.session.session.createdAt);
+      if (loginOnly) {
+        const bound = await findBoundPasskeys(ctx, user.id);
+        const creationOptions = await generateRegistrationOptions({
+          rpName: ctx.context.options.appName ?? rpId,
+          rpID: rpId,
+          // Random per ceremony, so it reveals nothing about the user.
+          userID: crypto.getRandomValues(new Uint8Array(32)),
+          userName: user.email,
+          userDisplayName: user.name || user.email,
+          attestationType: "none",
+          excludeCredentials: bound.map((row) => ({
+            id: row.credentialId,
+            transports: parseTransports(row.transports),
+          })),
+          authenticatorSelection: { residentKey: "required", userVerification: "required" },
+          supportedAlgorithmIDs: [COSE_ALG_ES256],
+        });
+        const challengeId = generateRandomString(32);
+        await ctx.context.internalAdapter.createVerificationValue({
+          identifier: `${REGISTER_IDENTIFIER_PREFIX}${user.id}:${challengeId}`,
+          value: JSON.stringify({
+            type: "airaccount-login-only-registration",
+            userId: user.id,
+            challenge: creationOptions.challenge,
+            userHandle: creationOptions.user.id,
+          } satisfies StoredLoginOnlyRegistrationChallenge),
+          expiresAt: new Date(Date.now() + challengeTtlSeconds * 1000),
+        });
+        return ctx.json({ challengeId, options: creationOptions });
+      }
       let kms: KmsBeginRegistrationResponse;
       try {
         kms = await kmsPost<KmsBeginRegistrationResponse>("/BeginRegistration", {
@@ -475,6 +715,7 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
     async (ctx) => {
       const { challengeId, response } = ctx.body;
       const session = ctx.context.session;
+      assertRecentSession(session.session.createdAt);
       try {
         assertCredentialResponseShape(response, "registration");
       } catch {
@@ -489,11 +730,19 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
       if (!consumed) {
         throw APIError.from("BAD_REQUEST", AIRACCOUNT_ERROR_CODES.CHALLENGE_NOT_FOUND);
       }
-      const stored = parseStoredChallenge<StoredRegistrationChallenge>(consumed.value);
-      if (!stored || stored.type !== "airaccount-registration" || stored.userId !== session.user.id) {
+      const stored = parseStoredChallenge<StoredRegistrationChallenge | StoredLoginOnlyRegistrationChallenge>(
+        consumed.value,
+      );
+      if (
+        !stored ||
+        (stored.type !== "airaccount-registration" && stored.type !== "airaccount-login-only-registration") ||
+        stored.userId !== session.user.id
+      ) {
         throw APIError.from("UNAUTHORIZED", AIRACCOUNT_ERROR_CODES.CHALLENGE_USER_MISMATCH);
       }
-      if (stored.kmsEndpoint !== kmsEndpoint) {
+      // A challenge only counts in the mode (and for the KMS) that made it.
+      const kmsChallenge = stored.type === "airaccount-registration" ? stored : null;
+      if (loginOnly ? kmsChallenge !== null : kmsChallenge?.kmsEndpoint !== kmsEndpoint) {
         throw APIError.from("BAD_REQUEST", AIRACCOUNT_ERROR_CODES.CHALLENGE_NOT_FOUND);
       }
       try {
@@ -519,7 +768,7 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
           expectedOrigin: options.origins,
           expectedRPID: rpId,
           requireUserVerification: true,
-          supportedAlgorithmIDs: stored.supportedAlgorithms,
+          supportedAlgorithmIDs: kmsChallenge ? kmsChallenge.supportedAlgorithms : [COSE_ALG_ES256],
         });
       } catch {
         throw APIError.from("BAD_REQUEST", AIRACCOUNT_ERROR_CODES.REGISTRATION_VERIFICATION_FAILED);
@@ -532,6 +781,13 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
       if (credential.id !== response.id) {
         throw APIError.from("BAD_REQUEST", AIRACCOUNT_ERROR_CODES.REGISTRATION_VERIFICATION_FAILED);
       }
+      if (loginOnly) {
+        try {
+          assertP256PublicKey(credential.publicKey);
+        } catch {
+          throw APIError.from("BAD_REQUEST", AIRACCOUNT_ERROR_CODES.REGISTRATION_VERIFICATION_FAILED);
+        }
+      }
       const existing = await ctx.context.adapter.findOne({
         model: "airAccountPasskey",
         where: [{ field: "credentialId", value: credential.id }],
@@ -541,51 +797,56 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
         // credential is registered.
         throw APIError.from("BAD_REQUEST", AIRACCOUNT_ERROR_CODES.REGISTRATION_VERIFICATION_FAILED);
       }
-      let kmsResult: KmsCompleteRegistrationResponse;
-      try {
-        kmsResult = await kmsPost<KmsCompleteRegistrationResponse>("/CompleteRegistration", {
-          ChallengeId: stored.kmsChallengeId,
-          // Only the fields a WebAuthn verifier needs, rebuilt explicitly:
-          // derived fields such as response.publicKey are dropped so the KMS
-          // must take the key from the same attestation verified above.
-          Credential: {
-            id: response.id,
-            rawId: response.rawId,
-            type: response.type,
-            ...(typeof response.authenticatorAttachment === "string"
-              ? { authenticatorAttachment: response.authenticatorAttachment }
-              : {}),
-            clientExtensionResults: isRecord(response.clientExtensionResults) ? response.clientExtensionResults : {},
-            response: {
-              clientDataJSON: response.response.clientDataJSON,
-              attestationObject: response.response.attestationObject,
-              ...(response.response.transports ? { transports: response.response.transports } : {}),
+      let kmsKeyId: string | null = null;
+      if (kmsChallenge) {
+        let kmsResult: KmsCompleteRegistrationResponse;
+        try {
+          kmsResult = await kmsPost<KmsCompleteRegistrationResponse>("/CompleteRegistration", {
+            ChallengeId: kmsChallenge.kmsChallengeId,
+            // Only the fields a WebAuthn verifier needs, rebuilt explicitly:
+            // derived fields such as response.publicKey are dropped so the KMS
+            // must take the key from the same attestation verified above.
+            Credential: {
+              id: response.id,
+              rawId: response.rawId,
+              type: response.type,
+              ...(typeof response.authenticatorAttachment === "string"
+                ? { authenticatorAttachment: response.authenticatorAttachment }
+                : {}),
+              clientExtensionResults: isRecord(response.clientExtensionResults) ? response.clientExtensionResults : {},
+              response: {
+                clientDataJSON: response.response.clientDataJSON,
+                attestationObject: response.response.attestationObject,
+                ...(response.response.transports ? { transports: response.response.transports } : {}),
+              },
             },
-          },
-        });
-      } catch {
-        throw APIError.from("BAD_GATEWAY", AIRACCOUNT_ERROR_CODES.KMS_COMPLETE_FAILED);
-      }
-      if (
-        !isRecord(kmsResult) ||
-        typeof kmsResult.KeyId !== "string" ||
-        kmsResult.KeyId.length === 0 ||
-        typeof kmsResult.CredentialId !== "string" ||
-        kmsResult.CredentialId.length === 0 ||
-        // Key derivation is asynchronous (the KMS reports "ready" later), so
-        // only an explicit failure state is rejected here.
-        typeof kmsResult.Status !== "string" ||
-        kmsResult.Status.length === 0 ||
-        ["error", "failed"].includes(kmsResult.Status.toLowerCase())
-      ) {
-        throw APIError.from("BAD_GATEWAY", AIRACCOUNT_ERROR_CODES.KMS_COMPLETE_FAILED);
-      }
-      if (kmsResult.CredentialId !== credential.id) {
-        throw APIError.from("BAD_GATEWAY", AIRACCOUNT_ERROR_CODES.KMS_CREDENTIAL_MISMATCH);
+          });
+        } catch {
+          throw APIError.from("BAD_GATEWAY", AIRACCOUNT_ERROR_CODES.KMS_COMPLETE_FAILED);
+        }
+        if (
+          !isRecord(kmsResult) ||
+          typeof kmsResult.KeyId !== "string" ||
+          kmsResult.KeyId.length === 0 ||
+          typeof kmsResult.CredentialId !== "string" ||
+          kmsResult.CredentialId.length === 0 ||
+          // Key derivation is asynchronous (the KMS reports "ready" later), so
+          // only an explicit failure state is rejected here.
+          typeof kmsResult.Status !== "string" ||
+          kmsResult.Status.length === 0 ||
+          ["error", "failed"].includes(kmsResult.Status.toLowerCase())
+        ) {
+          throw APIError.from("BAD_GATEWAY", AIRACCOUNT_ERROR_CODES.KMS_COMPLETE_FAILED);
+        }
+        if (kmsResult.CredentialId !== credential.id) {
+          throw APIError.from("BAD_GATEWAY", AIRACCOUNT_ERROR_CODES.KMS_CREDENTIAL_MISMATCH);
+        }
+        kmsKeyId = kmsResult.KeyId;
       }
       // Write the passkey row and the account row atomically; if either
       // fails, nothing is persisted. The catch also deletes the passkey row
       // for adapters without real transaction support.
+      const createdAt = new Date();
       let createdRowId: string | undefined;
       try {
         await runWithTransaction(ctx.context.adapter, async () => {
@@ -599,11 +860,11 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
               counter: credential.counter,
               transports: response.response.transports?.join(",") ?? null,
               userHandle: stored.userHandle,
-              kmsEndpoint: stored.kmsEndpoint,
-              kmsKeyId: kmsResult.KeyId,
+              kmsEndpoint: kmsChallenge?.kmsEndpoint ?? null,
+              kmsKeyId,
               address: null,
               chainId: null,
-              createdAt: new Date(),
+              createdAt,
             },
           });
           createdRowId = created.id;
@@ -627,7 +888,14 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
         }
         throw APIError.from("INTERNAL_SERVER_ERROR", AIRACCOUNT_ERROR_CODES.REGISTRATION_PERSIST_FAILED);
       }
-      return ctx.json({ credentialId: credential.id, kmsKeyId: kmsResult.KeyId });
+      const { id, email, name } = session.user;
+      await notify(
+        "onPasskeyAdded",
+        onPasskeyAdded,
+        { user: { id, email, name }, credentialId: credential.id, createdAt },
+        ctx,
+      );
+      return ctx.json({ credentialId: credential.id, kmsKeyId });
     },
   );
 
@@ -725,9 +993,7 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
             id: passkey.credentialId,
             publicKey: base64urlDecode(passkey.publicKey),
             counter: passkey.counter,
-            transports: passkey.transports
-              ? (passkey.transports.split(",") as AuthenticatorTransportFuture[])
-              : undefined,
+            transports: parseTransports(passkey.transports),
           },
           requireUserVerification: true,
         });
@@ -755,6 +1021,20 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
       if (!createdSession) {
         throw APIError.from("INTERNAL_SERVER_ERROR", AIRACCOUNT_ERROR_CODES.SESSION_CREATION_FAILED);
       }
+      // The passkey may have been deleted since it was looked up, after the
+      // deletion already listed the sessions to revoke.
+      const stillBound = await ctx.context.adapter.findOne<{ id: string }>({
+        model: "account",
+        where: [
+          { field: "providerId", value: AIRACCOUNT_PROVIDER_ID },
+          { field: "accountId", value: passkey.credentialId },
+          { field: "userId", value: passkey.userId },
+        ],
+      });
+      if (!stillBound) {
+        await ctx.context.internalAdapter.deleteSession(createdSession.token);
+        throw fail();
+      }
       const user = await ctx.context.internalAdapter.findUserById(passkey.userId);
       if (!user) {
         throw APIError.from("INTERNAL_SERVER_ERROR", AIRACCOUNT_ERROR_CODES.USER_NOT_FOUND);
@@ -771,32 +1051,92 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
       use: [sessionMiddleware],
     },
     async (ctx) => {
-      const userId = ctx.context.session.user.id;
-      const rows = await ctx.context.adapter.findMany<AirAccountPasskeyRow>({
-        model: "airAccountPasskey",
-        where: [{ field: "userId", value: userId }],
-      });
       // Only passkeys still bound to an airaccount account row are listed.
-      const accounts = await ctx.context.adapter.findMany<{ accountId: string }>({
-        model: "account",
+      const passkeys = await findBoundPasskeys(ctx, ctx.context.session.user.id);
+      return ctx.json({
+        passkeys: passkeys.map((row) => ({
+          credentialId: row.credentialId,
+          kmsEndpoint: row.kmsEndpoint,
+          kmsKeyId: row.kmsKeyId,
+          address: row.address,
+          chainId: row.chainId,
+          createdAt: row.createdAt,
+        })),
+      });
+    },
+  );
+
+  const deletePasskey = createAuthEndpoint(
+    "/airaccount/passkeys/delete",
+    {
+      method: "POST",
+      use: [sensitiveSessionMiddleware, freshSessionMiddleware],
+      body: objectSchema({ credentialId: boundedString("credentialId", MAX_FIELD_LENGTH) }),
+    },
+    async (ctx) => {
+      const { credentialId } = ctx.body;
+      const session = ctx.context.session;
+      assertRecentSession(session.session.createdAt);
+      const passkey = await ctx.context.adapter.findOne<AirAccountPasskeyRow>({
+        model: "airAccountPasskey",
         where: [
-          { field: "userId", value: userId },
-          { field: "providerId", value: AIRACCOUNT_PROVIDER_ID },
+          { field: "credentialId", value: credentialId },
+          { field: "userId", value: session.user.id },
         ],
       });
-      const boundCredentialIds = new Set(accounts.map((account) => account.accountId));
-      return ctx.json({
-        passkeys: rows
-          .filter((row) => boundCredentialIds.has(row.credentialId))
-          .map((row) => ({
-            credentialId: row.credentialId,
-            kmsEndpoint: row.kmsEndpoint,
-            kmsKeyId: row.kmsKeyId,
-            address: row.address,
-            chainId: row.chainId,
-            createdAt: row.createdAt,
-          })),
-      });
+      // Same error whether the passkey is unknown or belongs to someone else.
+      if (!passkey) {
+        throw APIError.from("NOT_FOUND", AIRACCOUNT_ERROR_CODES.PASSKEY_NOT_FOUND);
+      }
+      const accountWhere = [
+        { field: "providerId", value: AIRACCOUNT_PROVIDER_ID },
+        { field: "accountId", value: passkey.credentialId },
+        { field: "userId", value: session.user.id },
+      ];
+      try {
+        await runWithTransaction(
+          ctx.context.adapter,
+          async () => {
+            const adapter = await getCurrentAdapter(ctx.context.adapter);
+            // The account row goes first: without real transactions a failure
+            // in between leaves a passkey that cannot sign in and can be
+            // deleted again.
+            const account = await adapter.findOne<{ id: string }>({ model: "account", where: accountWhere });
+            if (account) {
+              await ctx.context.internalAdapter.deleteAccount(account.id);
+              // A host database hook can veto the delete without an error.
+              if (await adapter.findOne({ model: "account", where: accountWhere })) {
+                throw new Error("account deletion was rejected");
+              }
+            }
+            await adapter.deleteMany({
+              model: "airAccountPasskey",
+              where: [{ field: "id", value: passkey.id }],
+            });
+          },
+          {
+            // The rows are gone by then, so the sessions must still be revoked.
+            onAfterCommitHookError: (error) => {
+              ctx.context.logger.error(`airAccount: a hook failed after deleting a passkey (${errorName(error)})`);
+            },
+          },
+        );
+      } catch {
+        throw APIError.from("INTERNAL_SERVER_ERROR", AIRACCOUNT_ERROR_CODES.PASSKEY_DELETE_FAILED);
+      }
+      const removedAt = new Date();
+      const revoked = await revokeOtherSessions(ctx, session.user.id, session.session.token);
+      const { id, email, name } = session.user;
+      await notify(
+        "onPasskeyRemoved",
+        onPasskeyRemoved,
+        { user: { id, email, name }, credentialId: passkey.credentialId, removedAt },
+        ctx,
+      );
+      if (!revoked) {
+        throw APIError.from("INTERNAL_SERVER_ERROR", AIRACCOUNT_ERROR_CODES.SESSION_REVOKE_FAILED);
+      }
+      return ctx.json({ status: true });
     },
   );
 
@@ -806,7 +1146,8 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
     rateLimit: [
       {
         pathMatcher: (path: string) =>
-          path.startsWith("/airaccount/sign-in/") || path.startsWith("/airaccount/register/"),
+          path.startsWith("/airaccount/sign-in/") || path.startsWith("/airaccount/register/") ||
+          path === "/airaccount/passkeys/delete",
         window: 60,
         max: 10,
       },
@@ -817,6 +1158,7 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
       signInOptions,
       signInVerify,
       status,
+      deletePasskey,
     },
     hooks: {
       before: [
@@ -830,6 +1172,11 @@ export function airAccount(options: AirAccountOptions): BetterAuthPlugin {
               where: [{ field: "id", value: accountId }],
             });
             if (account?.providerId === AIRACCOUNT_PROVIDER_ID) {
+              // Unlinking would skip the recent-session rule, the session
+              // revocation and the callback of /airaccount/passkeys/delete.
+              if (loginOnly) {
+                throw APIError.from("BAD_REQUEST", AIRACCOUNT_ERROR_CODES.PASSKEY_UNLINK_NOT_ALLOWED);
+              }
               // The account row is gone by the time the after hook runs, so
               // capture what we need now.
               (ctx.context as unknown as Record<string, unknown>).__airAccountUnlink = {
