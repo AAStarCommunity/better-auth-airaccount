@@ -2,7 +2,38 @@
 
 A [Better Auth](https://better-auth.com) plugin that lets users **sign in with an AirAccount**: a passkey whose WebAuthn `rpId` is fixed to `aastar.io` and whose on-chain private key is generated and held inside a KMS TEE (trusted execution environment).
 
-The plugin is designed to run inside an identity provider — AAStar's Passport (`https://cos72.aastar.io/passport`, Cloudflare Workers + D1) — so that downstream apps can offer "Sign in with AirAccount" over OIDC.
+The plugin is designed to run inside an identity provider — AAStar's Passport (`https://passport.aastar.io`, Cloudflare Workers + D1) — so that downstream apps can offer "Sign in with AirAccount" over OIDC.
+
+## Integration（社区网站接入）
+
+Status: test release (Sepolia, `0.1.0-alpha`). The live overview, the list of connected sites and an interactive prompt generator are at **https://passport.aastar.io**. A working community site: **https://cos72.aastar.io** (demo only). For now `wallet_address` is returned only for people who already have an AirAccount; creating one from Passport is not live yet.
+
+1. **Apply.** Sign in at https://passport.aastar.io/apply and submit your community's name, description, website and callback URL (`https://<your-site>/api/auth/callback/airaccount` for Better Auth sites). An admin reviews it and emails you a `client_id`.
+2. **Hand it to an AI.** Give your coding assistant the prompt below (or generate it on the home page with your `client_id` filled in).
+3. **Deploy and check.** Click "Sign in with AirAccount", finish sign-in and consent on Passport, and you return signed in. A `redirect_uri` error means the callback differs from the one you registered.
+
+```text
+Add "Sign in with AirAccount" to this site.
+Reference: https://github.com/AAStarCommunity/better-auth-airaccount (README section "Relying party";
+examples/community-site-worker is a complete, deployable site)
+Issuer: https://passport.aastar.io
+Discovery: https://passport.aastar.io/.well-known/openid-configuration
+client_id: <your client_id>
+Callback URL: https://<your-site>/api/auth/callback/airaccount
+If the site already uses Better Auth: install @aastar/better-auth-airaccount and add
+genericOAuth({ config: [airAccountProvider({ clientId })] }) (import from
+"@aastar/better-auth-airaccount/provider"); the button calls
+authClient.signIn.social({ provider: "airaccount", callbackURL: "/" }).
+Otherwise use the project's existing OAuth/OIDC library: authorization code + PKCE S256,
+public client (no secret), scope "openid wallet".
+Read the wallet address only from the verified ID token's wallet_address claim (with chain_id);
+never accept it from the browser.
+Tell me which environment variables to set when done.
+```
+
+No site yet? Copy `examples/community-site-worker` and follow its README (create a D1 database, set `BETTER_AUTH_SECRET`, `wrangler deploy`).
+
+What you get: users sign in with a passkey (no passwords to store, reset or leak), one account across connected communities, the site never receives the user's email, and — after consent — a verified AirAccount wallet address for points, airdrops or token/SBT gating. Standard OIDC, open source, no lock-in.
 
 ## Security model
 
